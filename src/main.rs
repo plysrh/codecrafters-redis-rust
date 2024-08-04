@@ -1,9 +1,11 @@
 #![allow(unused_imports)]
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 use std::thread;
 
-fn parse_and_respond(input: &str) -> String {
+fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, String>>>) -> String {
     let lines: Vec<&str> = input.split("\r\n").collect();
 
     if lines.len() < 3 {
@@ -32,8 +34,30 @@ fn parse_and_respond(input: &str) -> String {
         "ECHO" => {
             if commands.len() > 1 {
                 let arg = commands[1];
-
                 format!("${}\r\n{}\r\n", arg.len(), arg)
+            } else {
+                "+PONG\r\n".to_string()
+            }
+        }
+        "SET" => {
+            if commands.len() > 2 {
+                let key = commands[1].to_string();
+                let value = commands[2].to_string();
+                let mut map = store.lock().unwrap();
+                map.insert(key, value);
+                "+OK\r\n".to_string()
+            } else {
+                "+PONG\r\n".to_string()
+            }
+        }
+        "GET" => {
+            if commands.len() > 1 {
+                let key = commands[1];
+                let map = store.lock().unwrap();
+                match map.get(key) {
+                    Some(value) => format!("${}\r\n{}\r\n", value.len(), value),
+                    None => "$-1\r\n".to_string(),
+                }
             } else {
                 "+PONG\r\n".to_string()
             }
@@ -47,13 +71,15 @@ fn main() {
     println!("Logs from your program will appear here!");
 
     // Uncomment the code below to pass the first stage
-
+    let store = Arc::new(Mutex::new(HashMap::new()));
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
 
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
                 println!("accepted new connection");
+                let store_clone = Arc::clone(&store);
+
                 thread::spawn(move || {
                     let mut stream = stream;
 
@@ -64,7 +90,7 @@ fn main() {
                             Ok(0) => break, // Connection closed
                             Ok(n) => {
                                 let input = String::from_utf8_lossy(&buffer[..n]);
-                                let response = parse_and_respond(&input);
+                                let response = parse_and_respond(&input, store_clone.clone());
                                 stream.write_all(response.as_bytes()).unwrap();
                             }
                             Err(_) => break,
