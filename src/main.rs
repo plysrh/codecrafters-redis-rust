@@ -117,9 +117,9 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           _ => "$-1\r\n".to_string(),
         }
       }
+
       "+PONG\r\n".to_string()
     }
-    // RPUSH: appends elements to the end of a list
     "RPUSH" => {
       if commands.len() > 2 {
         let key = commands[1].to_string();
@@ -143,18 +143,33 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           }
         }
       }
+
       "+PONG\r\n".to_string()
     }
-    // LRANGE: lists elements from a list between start and stop indices
     "LRANGE" => {
       if commands.len() > 3 {
         let key = commands[1];
-        let start = commands[2].parse::<usize>().unwrap_or(0);
-        let stop = commands[3].parse::<usize>().unwrap_or(0);
+        let start_raw = commands[2].parse::<i32>().unwrap_or(0);
+        let stop_raw = commands[3].parse::<i32>().unwrap_or(0);
         let map = store.lock().unwrap();
 
         return match map.get(key) {
           Some(RedisValue::List(list)) => {
+            let len = list.len() as i32;
+            
+            // Convert negative indices to positive
+            let start = if start_raw < 0 {
+              (len + start_raw).max(0) as usize
+            } else {
+              start_raw as usize
+            };
+            
+            let stop = if stop_raw < 0 {
+              (len + stop_raw).max(0) as usize
+            } else {
+              stop_raw as usize
+            };
+            
             // Validate indices
             if start >= list.len() || start > stop {
               return "*0\r\n".to_string(); // Empty array
@@ -163,7 +178,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
             // Adjust stop if it exceeds length
             let end = if stop >= list.len() { list.len() - 1 } else { stop };
             // Extract elements from range
-            let slice = &list[start..=end];
+            let slice = &list[start..=end];            
             // Format as RESP array
             let mut result = format!("*{}\r\n", slice.len());
 
@@ -176,6 +191,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           _ => "*0\r\n".to_string(), // List doesn't exist or isn't a list
         }
       }
+
       "+PONG\r\n".to_string()
     }
     // Unrecognized command: respond with default PONG
