@@ -12,37 +12,50 @@ enum RedisValue {
   List(Vec<String>),
 }
 
+/// Parses RESP commands and generates appropriate responses
+/// 
+/// # Arguments
+/// * `input` - RESP command received from client
+/// * `store` - Thread-safe shared data store
+/// 
+/// # Returns
+/// String with formatted RESP response
 fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>) -> String {
+  // Split input by RESP delimiters (\r\n)
   let lines: Vec<&str> = input.split("\r\n").collect();
 
+  // Basic RESP format validation
   if lines.len() < 3 {
     return "+PONG\r\n".to_string();
   }
 
-  // Parse RESP array format: *2\r\n$4\r\nECHO\r\n$3\r\nhey\r\n
+  // RESP parser: extract commands from format *2\r\n$4\r\nECHO\r\n$3\r\nhey\r\n
   let mut i = 0;
   let mut commands = Vec::new();
 
+  // Look for lines starting with '$' (bulk strings) and extract content
   while i < lines.len() {
     if lines[i].starts_with('$') && i + 1 < lines.len() {
-      commands.push(lines[i + 1]);
-
-      i += 2;
+      commands.push(lines[i + 1]); // Content is on the next line
+      i += 2; // Skip both length line and content line
     } else {
       i += 1;
     }
   }
 
+  // If no commands found, respond with default PONG
   if commands.is_empty() {
     return "+PONG\r\n".to_string();
   }
 
+  // Process commands (case-insensitive)
   match commands[0].to_uppercase().as_str() {
+    // PING: connectivity test command
     "PING" => "+PONG\r\n".to_string(),
     "ECHO" => {
       if commands.len() > 1 {
         let arg = commands[1];
-
+        // RESP bulk string format: $length\r\ncontent\r\n
         format!("${}\r\n{}\r\n", arg.len(), arg)
       } else {
         "+PONG\r\n".to_string()
@@ -54,8 +67,10 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         let value = commands[2].to_string();
         let mut expiry = None;
 
+        // Check PX option for expiration in milliseconds
         if commands.len() > 4 && commands[3].to_uppercase() == "PX" {
           if let Ok(ms) = commands[4].parse::<u64>() {
+            // Calculate expiration timestamp
             let now = SystemTime::now()
               .duration_since(UNIX_EPOCH)
               .unwrap()
@@ -65,13 +80,14 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           }
         }
 
+        // Lock store and insert value
         let mut map = store.lock().unwrap();
 
         map.insert(key, RedisValue::String(value, expiry));
 
         return "+OK\r\n".to_string()
       }
-        
+
       "+PONG\r\n".to_string()
     }
     "GET" => {
@@ -89,30 +105,35 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
               if now > *exp_time {
                 map.remove(key);
 
+                // Null bulk string
                 return "$-1\r\n".to_string();
               }
             }
 
+            // Return value as bulk string
             format!("${}\r\n{}\r\n", value.len(), value)
           }
           Some(RedisValue::List(_)) => "$-1\r\n".to_string(),
-          None => "$-1\r\n".to_string(),
+          _ => "$-1\r\n".to_string(),
         }
       }
-
-       "+PONG\r\n".to_string()
+      "+PONG\r\n".to_string()
     }
+    // RPUSH: appends elements to the end of a list
     "RPUSH" => {
       if commands.len() > 2 {
         let key = commands[1].to_string();
+        // Extract all elements from index 2 onwards
         let elements: Vec<String> = commands[2..].iter().map(|s| s.to_string()).collect();
         let mut map = store.lock().unwrap();
 
         return match map.get_mut(&key) {
+          // Existing list: append elements
           Some(RedisValue::List(list)) => {
             list.extend(elements);
-            format!(":{}\r\n", list.len())
+            format!(":{}\r\n", list.len()) // RESP integer: list length
           }
+          // Key doesn't exist or isn't a list: create new list
           _ => {
             let new_list = elements;
             let len = new_list.len();
@@ -122,18 +143,50 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           }
         }
       }
-
       "+PONG\r\n".to_string()
     }
+    // LRANGE: lists elements from a list between start and stop indices
+    "LRANGE" => {
+      if commands.len() > 3 {
+        let key = commands[1];
+        let start = commands[2].parse::<usize>().unwrap_or(0);
+        let stop = commands[3].parse::<usize>().unwrap_or(0);
+        let map = store.lock().unwrap();
+
+        return match map.get(key) {
+          Some(RedisValue::List(list)) => {
+            // Validate indices
+            if start >= list.len() || start > stop {
+              return "*0\r\n".to_string(); // Empty array
+            }
+            
+            // Adjust stop if it exceeds length
+            let end = if stop >= list.len() { list.len() - 1 } else { stop };
+            // Extract elements from range
+            let slice = &list[start..=end];
+            // Format as RESP array
+            let mut result = format!("*{}\r\n", slice.len());
+
+            for element in slice {
+              result.push_str(&format!("${}\r\n{}\r\n", element.len(), element));
+            }
+
+            result
+          }
+          _ => "*0\r\n".to_string(), // List doesn't exist or isn't a list
+        }
+      }
+      "+PONG\r\n".to_string()
+    }
+    // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
   }
 }
 
+/// Main function: starts the Redis server
 fn main() {
-  // You can use print statements as follows for debugging, they'll be visible when running tests.
   println!("Logs from your program will appear here!");
 
-  // Uncomment the code below to pass the first stage
   let store = Arc::new(Mutex::new(HashMap::<String, RedisValue>::new()));
   let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
 
@@ -148,23 +201,26 @@ fn main() {
           let mut stream = stream;
 
           loop {
-            let mut buffer = [0; 512];
+            let mut buffer = [0; 512]; // Buffer to receive data
 
             match stream.read(&mut buffer) {
-              Ok(0) => break, // Connection closed
+              Ok(0) => break, // Client closed connection
               Ok(n) => {
-                let input = String::from_utf8_lossy(&buffer[..n]);
+                // Convert bytes to string (handles invalid UTF-8)
+                let input = String::from_utf8_lossy(&buffer[..n]);                
+                // Process command and generate response
                 let response = parse_and_respond(&input, store_clone.clone());
 
+                // Send response to client
                 stream.write_all(response.as_bytes()).unwrap();
               }
-              Err(_) => break,
+              Err(_) => break, // Network error, close connection
             }
           }
         });
       }
       Err(e) => {
-        println!("error: {}", e);
+        println!("error: {}", e); // Error accepting connection
       }
     }
   }
