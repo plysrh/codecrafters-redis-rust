@@ -105,20 +105,21 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     "RPUSH" => {
       if commands.len() > 2 {
         let key = commands[1].to_string();
-        let element = commands[2].to_string();
+        let elements: Vec<String> = commands[2..].iter().map(|s| s.to_string()).collect();
         let mut map = store.lock().unwrap();
 
         return match map.get_mut(&key) {
-            Some(RedisValue::List(list)) => {
-                list.push(element);
-                format!(":{}\r\n", list.len())
-            }
-            _ => {
-                let mut new_list = Vec::new();
-                new_list.push(element);
-                map.insert(key, RedisValue::List(new_list));
-                ":1\r\n".to_string()
-            }
+          Some(RedisValue::List(list)) => {
+            list.extend(elements);
+            format!(":{}\r\n", list.len())
+          }
+          _ => {
+            let new_list = elements;
+            let len = new_list.len();
+
+            map.insert(key, RedisValue::List(new_list));
+            format!(":{}\r\n", len)
+          }
         }
       }
 
