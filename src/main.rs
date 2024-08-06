@@ -4,8 +4,9 @@ use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, String>>>) -> String {
+fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, (String, Option<u64>)>>>) -> String {
     let lines: Vec<&str> = input.split("\r\n").collect();
 
     if lines.len() < 3 {
@@ -43,8 +44,17 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, String>>>) ->
             if commands.len() > 2 {
                 let key = commands[1].to_string();
                 let value = commands[2].to_string();
+                let mut expiry = None;
+                
+                if commands.len() > 4 && commands[3].to_uppercase() == "PX" {
+                    if let Ok(ms) = commands[4].parse::<u64>() {
+                        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+                        expiry = Some(now + ms);
+                    }
+                }
+                
                 let mut map = store.lock().unwrap();
-                map.insert(key, value);
+                map.insert(key, (value, expiry));
                 "+OK\r\n".to_string()
             } else {
                 "+PONG\r\n".to_string()
@@ -53,9 +63,19 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, String>>>) ->
         "GET" => {
             if commands.len() > 1 {
                 let key = commands[1];
-                let map = store.lock().unwrap();
+                let mut map = store.lock().unwrap();
+                let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_millis() as u64;
+                
                 match map.get(key) {
-                    Some(value) => format!("${}\r\n{}\r\n", value.len(), value),
+                    Some((value, expiry)) => {
+                        if let Some(exp_time) = expiry {
+                            if now > *exp_time {
+                                map.remove(key);
+                                return "$-1\r\n".to_string();
+                            }
+                        }
+                        format!("${}\r\n{}\r\n", value.len(), value)
+                    }
                     None => "$-1\r\n".to_string(),
                 }
             } else {
@@ -71,7 +91,7 @@ fn main() {
     println!("Logs from your program will appear here!");
 
     // Uncomment the code below to pass the first stage
-    let store = Arc::new(Mutex::new(HashMap::new()));
+    let store = Arc::new(Mutex::new(HashMap::<String, (String, Option<u64>)>::new()));
     let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
 
     for stream in listener.incoming() {
