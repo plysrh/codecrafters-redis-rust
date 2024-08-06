@@ -43,14 +43,11 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     }
   }
 
-  // If no commands found, respond with default PONG
   if commands.is_empty() {
     return "+PONG\r\n".to_string();
   }
 
-  // Process commands (case-insensitive)
   match commands[0].to_uppercase().as_str() {
-    // PING: connectivity test command
     "PING" => "+PONG\r\n".to_string(),
     "ECHO" => {
       if commands.len() > 1 {
@@ -136,6 +133,34 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           // Key doesn't exist or isn't a list: create new list
           _ => {
             let new_list = elements;
+            let len = new_list.len();
+
+            map.insert(key, RedisValue::List(new_list));
+            format!(":{}\r\n", len)
+          }
+        }
+      }
+
+      "+PONG\r\n".to_string()
+    }
+    "LPUSH" => {
+      if commands.len() > 2 {
+        let key = commands[1].to_string();
+        // Extract all elements from index 2 onwards
+        let elements: Vec<String> = commands[2..].iter().map(|s| s.to_string()).collect();
+        let mut map = store.lock().unwrap();
+
+        return match map.get_mut(&key) {
+          // Existing list: prepend elements one by one from left to right
+          Some(RedisValue::List(list)) => {
+            for element in elements {
+              list.insert(0, element);
+            }
+            format!(":{}\r\n", list.len()) // RESP integer: list length
+          }
+          // Key doesn't exist or isn't a list: create new list with reversed elements
+          _ => {
+            let new_list: Vec<String> = elements.into_iter().rev().collect();
             let len = new_list.len();
 
             map.insert(key, RedisValue::List(new_list));
