@@ -120,17 +120,14 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     "RPUSH" => {
       if commands.len() > 2 {
         let key = commands[1].to_string();
-        // Extract all elements from index 2 onwards
         let elements: Vec<String> = commands[2..].iter().map(|s| s.to_string()).collect();
         let mut map = store.lock().unwrap();
 
         return match map.get_mut(&key) {
-          // Existing list: append elements
           Some(RedisValue::List(list)) => {
             list.extend(elements);
-            format!(":{}\r\n", list.len()) // RESP integer: list length
+            format!(":{}\r\n", list.len())
           }
-          // Key doesn't exist or isn't a list: create new list
           _ => {
             let new_list = elements;
             let len = new_list.len();
@@ -146,7 +143,6 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     "LPUSH" => {
       if commands.len() > 2 {
         let key = commands[1].to_string();
-        // Extract all elements from index 2 onwards
         let elements: Vec<String> = commands[2..].iter().map(|s| s.to_string()).collect();
         let mut map = store.lock().unwrap();
 
@@ -156,9 +152,9 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
             for element in elements {
               list.insert(0, element);
             }
-            format!(":{}\r\n", list.len()) // RESP integer: list length
+
+            format!(":{}\r\n", list.len())
           }
-          // Key doesn't exist or isn't a list: create new list with reversed elements
           _ => {
             let new_list: Vec<String> = elements.into_iter().rev().collect();
             let len = new_list.len();
@@ -181,14 +177,12 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         return match map.get(key) {
           Some(RedisValue::List(list)) => {
             let len = list.len() as i32;
-            
             // Convert negative indices to positive
             let start = if start_raw < 0 {
               (len + start_raw).max(0) as usize
             } else {
               start_raw as usize
             };
-            
             let stop = if stop_raw < 0 {
               (len + stop_raw).max(0) as usize
             } else {
@@ -228,10 +222,29 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           Some(RedisValue::List(list)) => {
             format!(":{}\r\n", list.len())
           }
-          _ => ":0\r\n".to_string(), // List doesn't exist or isn't a list
+          _ => ":0\r\n".to_string(),
         }
       }
+      "+PONG\r\n".to_string()
+    }
+    "LPOP" => {
+      if commands.len() > 1 {
+        let key = commands[1];
+        let mut map = store.lock().unwrap();
 
+        return match map.get_mut(key) {
+          Some(RedisValue::List(list)) => {
+            if list.is_empty() {
+              "$-1\r\n".to_string()
+            } else {
+              let element = list.remove(0);
+
+              format!("${}\r\n{}\r\n", element.len(), element) // Return as bulk string
+            }
+          }
+          _ => "$-1\r\n".to_string(),
+        }
+      }
       "+PONG\r\n".to_string()
     }
     // Unrecognized command: respond with default PONG
