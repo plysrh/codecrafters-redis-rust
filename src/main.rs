@@ -225,26 +225,62 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           _ => ":0\r\n".to_string(),
         }
       }
+
       "+PONG\r\n".to_string()
     }
     "LPOP" => {
       if commands.len() > 1 {
         let key = commands[1];
+        let count = if commands.len() > 2 {
+          commands[2].parse::<usize>().unwrap_or(1)
+        } else {
+          1
+        };
         let mut map = store.lock().unwrap();
 
         return match map.get_mut(key) {
           Some(RedisValue::List(list)) => {
             if list.is_empty() {
-              "$-1\r\n".to_string()
+              if count == 1 {
+                "$-1\r\n".to_string() // Single element: null bulk string
+              } else {
+                "*0\r\n".to_string() // Multiple elements: empty array
+              }
             } else {
-              let element = list.remove(0);
+              let remove_count = count.min(list.len());
+              let mut removed_elements = Vec::new();
+              
+              for _ in 0..remove_count {
+                removed_elements.push(list.remove(0));
+              }
+              
+              if count == 1 {
+                // Single element: return as bulk string
+                let element = &removed_elements[0];
 
-              format!("${}\r\n{}\r\n", element.len(), element) // Return as bulk string
+                format!("${}\r\n{}\r\n", element.len(), element)
+              } else {
+                // Multiple elements: return as RESP array
+                let mut result = format!("*{}\r\n", removed_elements.len());
+
+                for element in removed_elements {
+                  result.push_str(&format!("${}\r\n{}\r\n", element.len(), element));
+                }
+
+                result
+              }
             }
           }
-          _ => "$-1\r\n".to_string(),
+          _ => {
+            if count == 1 {
+              "$-1\r\n".to_string() // Single element: null bulk string
+            } else {
+              "*0\r\n".to_string() // Multiple elements: empty array
+            }
+          }
         }
       }
+
       "+PONG\r\n".to_string()
     }
     // Unrecognized command: respond with default PONG
