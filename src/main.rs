@@ -1,8 +1,8 @@
 #![allow(unused_imports)]
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Write};
-use std::net::TcpListener;
-use std::sync::{Arc, Mutex};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,6 +12,15 @@ enum RedisValue {
   List(Vec<String>),
 }
 
+#[derive(Clone)]
+struct BlockedClient {
+  key: String,
+  condvar: Arc<Condvar>,
+  result: Arc<Mutex<Option<String>>>,
+}
+
+type BlockedClients = Arc<Mutex<VecDeque<BlockedClient>>>;
+
 /// Parses RESP commands and generates appropriate responses
 /// 
 /// # Arguments
@@ -20,7 +29,7 @@ enum RedisValue {
 /// 
 /// # Returns
 /// String with formatted RESP response
-fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>) -> String {
+fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients) -> String {
   // Split input by RESP delimiters (\r\n)
   let lines: Vec<&str> = input.split("\r\n").collect();
 
@@ -122,8 +131,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         let key = commands[1].to_string();
         let elements: Vec<String> = commands[2..].iter().map(|s| s.to_string()).collect();
         let mut map = store.lock().unwrap();
-
-        return match map.get_mut(&key) {
+        let result = match map.get_mut(&key) {
           Some(RedisValue::List(list)) => {
             list.extend(elements);
             format!(":{}\r\n", list.len())
@@ -132,10 +140,15 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
             let new_list = elements;
             let len = new_list.len();
 
-            map.insert(key, RedisValue::List(new_list));
+            map.insert(key.clone(), RedisValue::List(new_list));
             format!(":{}\r\n", len)
           }
-        }
+        };
+        
+        // Check for blocked clients and notify the first one
+        notify_blocked_clients(&key, &mut map, blocked_clients);
+
+        return result;
       }
 
       "+PONG\r\n".to_string()
@@ -145,8 +158,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         let key = commands[1].to_string();
         let elements: Vec<String> = commands[2..].iter().map(|s| s.to_string()).collect();
         let mut map = store.lock().unwrap();
-
-        return match map.get_mut(&key) {
+        let result = match map.get_mut(&key) {
           // Existing list: prepend elements one by one from left to right
           Some(RedisValue::List(list)) => {
             for element in elements {
@@ -159,10 +171,15 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
             let new_list: Vec<String> = elements.into_iter().rev().collect();
             let len = new_list.len();
 
-            map.insert(key, RedisValue::List(new_list));
+            map.insert(key.clone(), RedisValue::List(new_list));
             format!(":{}\r\n", len)
           }
-        }
+        };
+        
+        // Check for blocked clients and notify the first one
+        notify_blocked_clients(&key, &mut map, blocked_clients);
+
+        return result;
       }
 
       "+PONG\r\n".to_string()
@@ -283,8 +300,81 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
 
       "+PONG\r\n".to_string()
     }
+    "BLPOP" => {
+      if commands.len() > 2 {
+        let key = commands[1].to_string();
+        let mut map = store.lock().unwrap();
+        
+        // Check if list exists and has elements
+        match map.get_mut(&key) {
+          Some(RedisValue::List(list)) if !list.is_empty() => {
+            // List has elements, pop immediately
+            let element = list.remove(0);
+
+            return format!("*2\r\n${}\r\n{}\r\n${}\r\n{}\r\n", 
+                          key.len(), key, element.len(), element);
+          }
+          _ => {
+            // List is empty or doesn't exist, block
+            drop(map); // Release the lock
+            
+            let condvar = Arc::new(Condvar::new());
+            let result = Arc::new(Mutex::new(None));
+            let blocked_client = BlockedClient {
+              key: key.clone(),
+              condvar: condvar.clone(),
+              result: result.clone(),
+            };
+            
+            // Add to blocked clients queue
+            {
+              let mut blocked = blocked_clients.lock().unwrap();
+
+              blocked.push_back(blocked_client);
+            }
+            
+            // Wait for notification
+            let mut result_guard = result.lock().unwrap();
+
+            while result_guard.is_none() {
+              result_guard = condvar.wait(result_guard).unwrap();
+            }
+            
+            return result_guard.take().unwrap();
+          }
+        }
+      }
+
+      "+PONG\r\n".to_string()
+    }
     // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
+  }
+}
+
+// Helper function to notify blocked clients when elements are added
+fn notify_blocked_clients(key: &str, map: &mut HashMap<String, RedisValue>, blocked_clients: BlockedClients) {
+  let mut blocked = blocked_clients.lock().unwrap();
+  
+  // Find the first client waiting for this key
+  if let Some(pos) = blocked.iter().position(|client| client.key == key) {
+    let client = blocked.remove(pos).unwrap();
+    
+    // Try to pop an element for the blocked client
+    if let Some(RedisValue::List(list)) = map.get_mut(key) {
+      if !list.is_empty() {
+        let element = list.remove(0);
+        let response = format!("*2\r\n${}\r\n{}\r\n${}\r\n{}\r\n", 
+                              key.len(), key, element.len(), element);
+        
+        // Set the result and notify the waiting thread
+        {
+          let mut result = client.result.lock().unwrap();
+          *result = Some(response);
+        }
+        client.condvar.notify_one();
+      }
+    }
   }
 }
 
@@ -293,6 +383,7 @@ fn main() {
   println!("Logs from your program will appear here!");
 
   let store = Arc::new(Mutex::new(HashMap::<String, RedisValue>::new()));
+  let blocked_clients: BlockedClients = Arc::new(Mutex::new(VecDeque::new()));
   let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
 
   for stream in listener.incoming() {
@@ -301,6 +392,7 @@ fn main() {
         println!("accepted new connection");
 
         let store_clone = Arc::clone(&store);
+        let blocked_clients_clone = Arc::clone(&blocked_clients);
 
         thread::spawn(move || {
           let mut stream = stream;
@@ -314,7 +406,7 @@ fn main() {
                 // Convert bytes to string (handles invalid UTF-8)
                 let input = String::from_utf8_lossy(&buffer[..n]);                
                 // Process command and generate response
-                let response = parse_and_respond(&input, store_clone.clone());
+                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone());
 
                 // Send response to client
                 stream.write_all(response.as_bytes()).unwrap();
