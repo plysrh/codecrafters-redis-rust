@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 #[derive(Clone)]
 enum RedisValue {
@@ -303,6 +303,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     "BLPOP" => {
       if commands.len() > 2 {
         let key = commands[1].to_string();
+        let timeout_secs = commands[2].parse::<f64>().unwrap_or(0.0);
         let mut map = store.lock().unwrap();
         
         // Check if list exists and has elements
@@ -310,7 +311,6 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           Some(RedisValue::List(list)) if !list.is_empty() => {
             // List has elements, pop immediately
             let element = list.remove(0);
-
             return format!("*2\r\n${}\r\n{}\r\n${}\r\n{}\r\n", 
                           key.len(), key, element.len(), element);
           }
@@ -329,22 +329,42 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
             // Add to blocked clients queue
             {
               let mut blocked = blocked_clients.lock().unwrap();
-
               blocked.push_back(blocked_client);
             }
             
-            // Wait for notification
+            // Wait for notification with timeout
             let mut result_guard = result.lock().unwrap();
-
-            while result_guard.is_none() {
-              result_guard = condvar.wait(result_guard).unwrap();
-            }
             
-            return result_guard.take().unwrap();
+            if timeout_secs == 0.0 {
+              // Infinite timeout
+              while result_guard.is_none() {
+                result_guard = condvar.wait(result_guard).unwrap();
+              }
+
+              return result_guard.take().unwrap();
+            } else {
+              // Finite timeout
+              let timeout_duration = Duration::from_secs_f64(timeout_secs);
+              let (guard, timeout_result) = condvar.wait_timeout(result_guard, timeout_duration).unwrap();
+              
+              if timeout_result.timed_out() {
+                // Timeout occurred, remove from blocked clients if still there
+                {
+                  let mut blocked = blocked_clients.lock().unwrap();
+
+                  blocked.retain(|client| !Arc::ptr_eq(&client.result, &result));
+                }
+
+                return "*-1\r\n".to_string(); // Null array
+              } else if let Some(response) = guard.as_ref() {
+                return response.clone();
+              } else {
+                return "*-1\r\n".to_string(); // Fallback
+              }
+            }
           }
         }
       }
-
       "+PONG\r\n".to_string()
     }
     // Unrecognized command: respond with default PONG
@@ -364,12 +384,12 @@ fn notify_blocked_clients(key: &str, map: &mut HashMap<String, RedisValue>, bloc
     if let Some(RedisValue::List(list)) = map.get_mut(key) {
       if !list.is_empty() {
         let element = list.remove(0);
-        let response = format!("*2\r\n${}\r\n{}\r\n${}\r\n{}\r\n", 
-                              key.len(), key, element.len(), element);
+        let response = format!("*2\r\n${}\r\n{}\r\n${}\r\n{}\r\n", key.len(), key, element.len(), element);
         
         // Set the result and notify the waiting thread
         {
           let mut result = client.result.lock().unwrap();
+
           *result = Some(response);
         }
         client.condvar.notify_one();
