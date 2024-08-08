@@ -10,6 +10,13 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 enum RedisValue {
   String(String, Option<u64>),
   List(Vec<String>),
+  Stream(Vec<StreamEntry>),
+}
+
+#[derive(Clone)]
+struct StreamEntry {
+  id: String,
+  fields: Vec<(String, String)>, // key-value pairs
 }
 
 #[derive(Clone)]
@@ -365,6 +372,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           }
         }
       }
+
       "+PONG\r\n".to_string()
     }
     "TYPE" => {
@@ -375,8 +383,43 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         return match map.get(key) {
           Some(RedisValue::String(_, _)) => "+string\r\n".to_string(),
           Some(RedisValue::List(_)) => "+list\r\n".to_string(),
+          Some(RedisValue::Stream(_)) => "+stream\r\n".to_string(),
           _ => "+none\r\n".to_string(),
         }
+      }
+
+      "+PONG\r\n".to_string()
+    }
+    "XADD" => {
+      if commands.len() >= 4 && (commands.len() - 3) % 2 == 0 {
+        let key = commands[1].to_string();
+        let id = commands[2].to_string();
+        // Parse key-value pairs (starting from index 3, in pairs)
+        let mut fields = Vec::new();
+
+        for i in (3..commands.len()).step_by(2) {
+          if i + 1 < commands.len() {
+            fields.push((commands[i].to_string(), commands[i + 1].to_string()));
+          }
+        }
+        
+        let entry = StreamEntry {
+          id: id.clone(),
+          fields,
+        };
+        let mut map = store.lock().unwrap();
+
+        match map.get_mut(&key) {
+          Some(RedisValue::Stream(stream)) => {
+            stream.push(entry);
+          }
+          _ => {
+            // Create new stream
+            map.insert(key, RedisValue::Stream(vec![entry]));
+          }
+        }
+        
+        return format!("${}\r\n{}\r\n", id.len(), id);
       }
 
       "+PONG\r\n".to_string()
