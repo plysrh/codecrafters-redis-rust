@@ -367,6 +367,20 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
       }
       "+PONG\r\n".to_string()
     }
+    "TYPE" => {
+      if commands.len() > 1 {
+        let key = commands[1];
+        let map = store.lock().unwrap();
+        
+        return match map.get(key) {
+          Some(RedisValue::String(_, _)) => "+string\r\n".to_string(),
+          Some(RedisValue::List(_)) => "+list\r\n".to_string(),
+          _ => "+none\r\n".to_string(),
+        }
+      }
+
+      "+PONG\r\n".to_string()
+    }
     // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
   }
