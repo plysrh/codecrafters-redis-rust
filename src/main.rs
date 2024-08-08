@@ -394,6 +394,23 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
       if commands.len() >= 4 && (commands.len() - 3) % 2 == 0 {
         let key = commands[1].to_string();
         let id = commands[2].to_string();
+        
+        // Validate ID format and value
+        if let Err(error_msg) = validate_stream_id(&id) {
+          return format!("-ERR {}\r\n", error_msg);
+        }
+        
+        let mut map = store.lock().unwrap();
+        
+        // Check against existing stream entries
+        if let Some(RedisValue::Stream(stream)) = map.get(&key) {
+          if let Some(last_entry) = stream.last() {
+            if let Err(error_msg) = compare_stream_ids(&id, &last_entry.id) {
+              return format!("-ERR {}\r\n", error_msg);
+            }
+          }
+        }
+        
         // Parse key-value pairs (starting from index 3, in pairs)
         let mut fields = Vec::new();
 
@@ -407,8 +424,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           id: id.clone(),
           fields,
         };
-        let mut map = store.lock().unwrap();
-
+        
         match map.get_mut(&key) {
           Some(RedisValue::Stream(stream)) => {
             stream.push(entry);
@@ -427,6 +443,45 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
   }
+}
+
+// Helper function to validate stream ID format and minimum value
+fn validate_stream_id(id: &str) -> Result<(), String> {
+  if id == "0-0" {
+    return Err("The ID specified in XADD must be greater than 0-0".to_string());
+  }
+  
+  // Parse ID format: milliseconds-sequence
+  let parts: Vec<&str> = id.split('-').collect();
+
+  if parts.len() != 2 {
+    return Err("Invalid ID format".to_string());
+  }
+  
+  // Validate that both parts are valid numbers
+  if parts[0].parse::<u64>().is_err() || parts[1].parse::<u64>().is_err() {
+    return Err("Invalid ID format".to_string());
+  }
+  
+  Ok(())
+}
+
+// Helper function to compare stream IDs
+fn compare_stream_ids(new_id: &str, last_id: &str) -> Result<(), String> {
+  let new_parts: Vec<&str> = new_id.split('-').collect();
+  let last_parts: Vec<&str> = last_id.split('-').collect();
+  
+  let new_ms = new_parts[0].parse::<u64>().unwrap();
+  let new_seq = new_parts[1].parse::<u64>().unwrap();
+  let last_ms = last_parts[0].parse::<u64>().unwrap();
+  let last_seq = last_parts[1].parse::<u64>().unwrap();
+  
+  // New ID must be strictly greater than last ID
+  if new_ms < last_ms || (new_ms == last_ms && new_seq <= last_seq) {
+    return Err("The ID specified in XADD is equal or smaller than the target stream top item".to_string());
+  }
+  
+  Ok(())
 }
 
 // Helper function to notify blocked clients when elements are added
