@@ -438,6 +438,51 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
 
 // Helper function to generate stream ID (handles auto-generation)
 fn generate_stream_id(id_input: &str, existing_stream: Option<&RedisValue>) -> Result<String, String> {
+  if id_input == "*" {
+    // Full auto-generation: use current Unix timestamp in milliseconds
+    let current_ms = SystemTime::now()
+      .duration_since(UNIX_EPOCH)
+      .unwrap()
+      .as_millis() as u64;
+    
+    let seq = if let Some(RedisValue::Stream(stream)) = existing_stream {
+      // Find the highest sequence number for this millisecond timestamp
+      let mut max_seq_for_ms = None;
+
+      for entry in stream {
+        let entry_parts: Vec<&str> = entry.id.split('-').collect();
+        if entry_parts.len() == 2 {
+          if let (Ok(entry_ms), Ok(entry_seq)) = (entry_parts[0].parse::<u64>(), entry_parts[1].parse::<u64>()) {
+            if entry_ms == current_ms {
+              max_seq_for_ms = Some(max_seq_for_ms.unwrap_or(0).max(entry_seq));
+            }
+          }
+        }
+      }
+      
+      if let Some(max_seq) = max_seq_for_ms {
+        max_seq + 1
+      } else {
+        0 // First entry for this millisecond
+      }
+    } else {
+      0 // Empty stream
+    };
+    
+    let generated_id = format!("{}-{}", current_ms, seq);
+    
+    // Check against existing entries (should always pass for current timestamp)
+    if let Some(RedisValue::Stream(stream)) = existing_stream {
+      if let Some(last_entry) = stream.last() {
+        if let Err(error_msg) = compare_stream_ids(&generated_id, &last_entry.id) {
+          return Err(error_msg);
+        }
+      }
+    }
+    
+    return Ok(generated_id);
+  }
+  
   let parts: Vec<&str> = id_input.split('-').collect();
 
   if parts.len() != 2 {
