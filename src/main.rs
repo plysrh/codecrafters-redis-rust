@@ -318,6 +318,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           Some(RedisValue::List(list)) if !list.is_empty() => {
             // List has elements, pop immediately
             let element = list.remove(0);
+
             return format!("*2\r\n${}\r\n{}\r\n${}\r\n{}\r\n", 
                           key.len(), key, element.len(), element);
           }
@@ -336,6 +337,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
             // Add to blocked clients queue
             {
               let mut blocked = blocked_clients.lock().unwrap();
+
               blocked.push_back(blocked_client);
             }
             
@@ -393,24 +395,13 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     "XADD" => {
       if commands.len() >= 4 && (commands.len() - 3) % 2 == 0 {
         let key = commands[1].to_string();
-        let id = commands[2].to_string();
-        
-        // Validate ID format and value
-        if let Err(error_msg) = validate_stream_id(&id) {
-          return format!("-ERR {}\r\n", error_msg);
-        }
-        
+        let id_input = commands[2].to_string();
         let mut map = store.lock().unwrap();
-        
-        // Check against existing stream entries
-        if let Some(RedisValue::Stream(stream)) = map.get(&key) {
-          if let Some(last_entry) = stream.last() {
-            if let Err(error_msg) = compare_stream_ids(&id, &last_entry.id) {
-              return format!("-ERR {}\r\n", error_msg);
-            }
-          }
-        }
-        
+        // Generate actual ID (handle auto-generation)
+        let actual_id = match generate_stream_id(&id_input, map.get(&key)) {
+          Ok(id) => id,
+          Err(error_msg) => return format!("-ERR {}\r\n", error_msg),
+        };
         // Parse key-value pairs (starting from index 3, in pairs)
         let mut fields = Vec::new();
 
@@ -421,7 +412,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         }
         
         let entry = StreamEntry {
-          id: id.clone(),
+          id: actual_id.clone(),
           fields,
         };
         
@@ -435,7 +426,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           }
         }
         
-        return format!("${}\r\n{}\r\n", id.len(), id);
+        return format!("${}\r\n{}\r\n", actual_id.len(), actual_id);
       }
 
       "+PONG\r\n".to_string()
@@ -445,32 +436,93 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
   }
 }
 
-// Helper function to validate stream ID format and minimum value
-fn validate_stream_id(id: &str) -> Result<(), String> {
-  if id == "0-0" {
-    return Err("The ID specified in XADD must be greater than 0-0".to_string());
-  }
-  
-  // Parse ID format: milliseconds-sequence
-  let parts: Vec<&str> = id.split('-').collect();
+// Helper function to generate stream ID (handles auto-generation)
+fn generate_stream_id(id_input: &str, existing_stream: Option<&RedisValue>) -> Result<String, String> {
+  let parts: Vec<&str> = id_input.split('-').collect();
 
   if parts.len() != 2 {
     return Err("Invalid ID format".to_string());
   }
   
-  // Validate that both parts are valid numbers
-  if parts[0].parse::<u64>().is_err() || parts[1].parse::<u64>().is_err() {
-    return Err("Invalid ID format".to_string());
-  }
+  let ms_part = parts[0];
+  let seq_part = parts[1];
   
-  Ok(())
+  // Parse milliseconds part
+  let ms = ms_part.parse::<u64>().map_err(|_| "Invalid ID format".to_string())?;
+  
+  if seq_part == "*" {
+    // Auto-generate sequence number
+    let seq = if let Some(RedisValue::Stream(stream)) = existing_stream {
+      // Find the highest sequence number for this millisecond timestamp
+      let mut max_seq_for_ms = None;
+
+      for entry in stream {
+        let entry_parts: Vec<&str> = entry.id.split('-').collect();
+
+        if entry_parts.len() == 2 {
+          if let (Ok(entry_ms), Ok(entry_seq)) = (entry_parts[0].parse::<u64>(), entry_parts[1].parse::<u64>()) {
+            if entry_ms == ms {
+              max_seq_for_ms = Some(max_seq_for_ms.unwrap_or(0).max(entry_seq));
+            }
+          }
+        }
+      }
+      
+      if let Some(max_seq) = max_seq_for_ms {
+        max_seq + 1
+      } else if ms == 0 {
+        1 // Special case: for milliseconds=0, start sequence at 1
+      } else {
+        0 // For other milliseconds, start sequence at 0
+      }
+    } else if ms == 0 {
+      1 // Special case: for milliseconds=0, start sequence at 1
+    } else {
+      0 // For other milliseconds, start sequence at 0
+    };
+    
+    let generated_id = format!("{}-{}", ms, seq);
+    
+    // Validate the generated ID
+    if generated_id == "0-0" {
+      return Err("The ID specified in XADD must be greater than 0-0".to_string());
+    }
+    
+    // Check against existing entries
+    if let Some(RedisValue::Stream(stream)) = existing_stream {
+      if let Some(last_entry) = stream.last() {
+        if let Err(error_msg) = compare_stream_ids(&generated_id, &last_entry.id) {
+          return Err(error_msg);
+        }
+      }
+    }
+    
+    Ok(generated_id)
+  } else {
+    // Explicit sequence number
+    let _seq = seq_part.parse::<u64>().map_err(|_| "Invalid ID format".to_string())?;
+    
+    if id_input == "0-0" {
+      return Err("The ID specified in XADD must be greater than 0-0".to_string());
+    }
+    
+    // Check against existing entries
+    if let Some(RedisValue::Stream(stream)) = existing_stream {
+      if let Some(last_entry) = stream.last() {
+        if let Err(error_msg) = compare_stream_ids(id_input, &last_entry.id) {
+          return Err(error_msg);
+        }
+      }
+    }
+    
+    Ok(id_input.to_string())
+  }
 }
 
 // Helper function to compare stream IDs
 fn compare_stream_ids(new_id: &str, last_id: &str) -> Result<(), String> {
   let new_parts: Vec<&str> = new_id.split('-').collect();
   let last_parts: Vec<&str> = last_id.split('-').collect();
-  
   let new_ms = new_parts[0].parse::<u64>().unwrap();
   let new_seq = new_parts[1].parse::<u64>().unwrap();
   let last_ms = last_parts[0].parse::<u64>().unwrap();
