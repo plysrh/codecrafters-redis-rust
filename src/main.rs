@@ -431,6 +431,49 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
 
       "+PONG\r\n".to_string()
     }
+    "XRANGE" => {
+      if commands.len() >= 4 {
+        let key = commands[1];
+        let start_id = commands[2];
+        let end_id = commands[3];
+        let map = store.lock().unwrap();
+        
+        return match map.get(key) {
+          Some(RedisValue::Stream(stream)) => {
+            let mut result_entries = Vec::new();
+            
+            for entry in stream {
+              if is_id_in_range(&entry.id, start_id, end_id) {
+                result_entries.push(entry);
+              }
+            }
+            
+            // Format as RESP array
+            let mut result = format!("*{}\r\n", result_entries.len());
+
+            for entry in result_entries {
+              // Each entry is an array with 2 elements: [id, [field1, value1, field2, value2, ...]]
+              result.push_str("*2\r\n");
+              
+              // Entry ID as bulk string
+              result.push_str(&format!("${}\r\n{}\r\n", entry.id.len(), entry.id));
+              
+              // Fields array
+              result.push_str(&format!("*{}\r\n", entry.fields.len() * 2));
+
+              for (field_key, field_value) in &entry.fields {
+                result.push_str(&format!("${}\r\n{}\r\n", field_key.len(), field_key));
+                result.push_str(&format!("${}\r\n{}\r\n", field_value.len(), field_value));
+              }
+            }
+            
+            result
+          }
+          _ => "*0\r\n".to_string(), // Stream doesn't exist
+        }
+      }
+      "+PONG\r\n".to_string()
+    }
     // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
   }
@@ -444,7 +487,6 @@ fn generate_stream_id(id_input: &str, existing_stream: Option<&RedisValue>) -> R
       .duration_since(UNIX_EPOCH)
       .unwrap()
       .as_millis() as u64;
-    
     let seq = if let Some(RedisValue::Stream(stream)) = existing_stream {
       // Find the highest sequence number for this millisecond timestamp
       let mut max_seq_for_ms = None;
@@ -562,6 +604,40 @@ fn generate_stream_id(id_input: &str, existing_stream: Option<&RedisValue>) -> R
     
     Ok(id_input.to_string())
   }
+}
+
+// Helper function to check if an ID is within range (inclusive)
+fn is_id_in_range(entry_id: &str, start_id: &str, end_id: &str) -> bool {
+  let entry_parts: Vec<&str> = entry_id.split('-').collect();
+
+  if entry_parts.len() != 2 {
+    return false;
+  }
+  
+  let entry_ms = entry_parts[0].parse::<u64>().unwrap_or(0);
+  let entry_seq = entry_parts[1].parse::<u64>().unwrap_or(0);
+  // Parse start ID (default sequence to 0 if not provided)
+  let start_parts: Vec<&str> = start_id.split('-').collect();
+  let start_ms = start_parts[0].parse::<u64>().unwrap_or(0);
+  let start_seq = if start_parts.len() > 1 {
+    start_parts[1].parse::<u64>().unwrap_or(0)
+  } else {
+    0 // Default to 0 if sequence not provided
+  };
+  
+  // Parse end ID (default sequence to max if not provided)
+  let end_parts: Vec<&str> = end_id.split('-').collect();
+  let end_ms = end_parts[0].parse::<u64>().unwrap_or(u64::MAX);
+  let end_seq = if end_parts.len() > 1 {
+    end_parts[1].parse::<u64>().unwrap_or(u64::MAX)
+  } else {
+    u64::MAX // Default to max if sequence not provided
+  };
+  // Check if entry is within range (inclusive)
+  let after_start = entry_ms > start_ms || (entry_ms == start_ms && entry_seq >= start_seq);
+  let before_end = entry_ms < end_ms || (entry_ms == end_ms && entry_seq <= end_seq);
+  
+  after_start && before_end
 }
 
 // Helper function to compare stream IDs
