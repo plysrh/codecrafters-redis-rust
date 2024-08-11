@@ -652,7 +652,11 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
               "+PONG\r\n".to_string()
             }
           }
-          _ => "+PONG\r\n".to_string(),
+          _ => {
+            // Key doesn't exist, create it with value 1
+            map.insert(key, RedisValue::String("1".to_string(), None));
+            ":1\r\n".to_string()
+          }
         }
       }
 
