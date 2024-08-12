@@ -649,7 +649,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
 
               format!(":{}\r\n", num + 1)
             } else {
-              "+PONG\r\n".to_string()
+              "-ERR value is not an integer or out of range\r\n".to_string()
             }
           }
           _ => {
