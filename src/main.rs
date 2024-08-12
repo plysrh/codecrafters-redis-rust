@@ -477,52 +477,65 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     }
     "XREAD" => {
       if commands.len() >= 4 && commands[1].to_uppercase() == "STREAMS" {
-        let key = commands[2];
-        let start_id = commands[3];
-        let map = store.lock().unwrap();
+        // Parse multiple streams: XREAD STREAMS key1 key2 ... id1 id2 ...
+        let streams_start = 2;
+        let total_args = commands.len() - 2; // Exclude XREAD and STREAMS
         
-        return match map.get(key) {
-          Some(RedisValue::Stream(stream)) => {
-            let mut result_entries = Vec::new();
-            
-            for entry in stream {
-              if is_id_greater_than(&entry.id, start_id) {
-                result_entries.push(entry);
-              }
-            }
-            
-            if result_entries.is_empty() {
-              return "*0\r\n".to_string(); // No entries found
-            }
-            
-            // Format as RESP array: [[stream_key, [[id1, [fields1]], [id2, [fields2]], ...]]]
-            let mut result = "*1\r\n".to_string(); // Array of 1 stream
-            result.push_str("*2\r\n"); // Stream array: [key, entries]
-            
-            // Stream key
-            result.push_str(&format!("${}\r\n{}\r\n", key.len(), key));
-            
-            // Entries array
-            result.push_str(&format!("*{}\r\n", result_entries.len()));
-            for entry in result_entries {
-              // Each entry: [id, [field1, value1, field2, value2, ...]]
-              result.push_str("*2\r\n");
-              
-              // Entry ID
-              result.push_str(&format!("${}\r\n{}\r\n", entry.id.len(), entry.id));
-              
-              // Fields array
-              result.push_str(&format!("*{}\r\n", entry.fields.len() * 2));
-              for (field_key, field_value) in &entry.fields {
-                result.push_str(&format!("${}\r\n{}\r\n", field_key.len(), field_key));
-                result.push_str(&format!("${}\r\n{}\r\n", field_value.len(), field_value));
-              }
-            }
-            
-            result
-          }
-          _ => "*0\r\n".to_string(), // Stream doesn't exist
+        if total_args % 2 != 0 {
+          return "+PONG\r\n".to_string(); // Invalid format
         }
+        
+        let num_streams = total_args / 2;
+        let keys = &commands[streams_start..streams_start + num_streams];
+        let ids = &commands[streams_start + num_streams..];
+        
+        let map = store.lock().unwrap();
+        let mut result_streams = Vec::new();
+        
+        // Process each stream
+        for (i, key) in keys.iter().enumerate() {
+          if let Some(start_id) = ids.get(i) {
+            if let Some(RedisValue::Stream(stream)) = map.get(*key) {
+              let mut result_entries = Vec::new();
+              
+              for entry in stream {
+                if is_id_greater_than(&entry.id, start_id) {
+                  result_entries.push(entry);
+                }
+              }
+              
+              if !result_entries.is_empty() {
+                result_streams.push((*key, result_entries));
+              }
+            }
+          }
+        }
+        
+        if result_streams.is_empty() {
+          return "*0\r\n".to_string(); // No entries found in any stream
+        }
+        
+        // Format as RESP array: [[stream_key1, entries1], [stream_key2, entries2], ...]
+        let mut result = format!("*{}\r\n", result_streams.len());
+        
+        for (key, entries) in result_streams {
+          result.push_str("*2\r\n");
+          result.push_str(&format!("${}\r\n{}\r\n", key.len(), key));
+          result.push_str(&format!("*{}\r\n", entries.len()));
+
+          for entry in entries {
+            result.push_str("*2\r\n");
+            result.push_str(&format!("${}\r\n{}\r\n", entry.id.len(), entry.id));
+            result.push_str(&format!("*{}\r\n", entry.fields.len() * 2));
+
+            for (field_key, field_value) in &entry.fields {
+              result.push_str(&format!("${}\r\n{}\r\n", field_key.len(), field_key));
+              result.push_str(&format!("${}\r\n{}\r\n", field_value.len(), field_value));
+            }
+          }
+        }
+        
+        return result;
       }
 
       "+PONG\r\n".to_string()
