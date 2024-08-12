@@ -472,6 +472,59 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           _ => "*0\r\n".to_string(), // Stream doesn't exist
         }
       }
+
+      "+PONG\r\n".to_string()
+    }
+    "XREAD" => {
+      if commands.len() >= 4 && commands[1].to_uppercase() == "STREAMS" {
+        let key = commands[2];
+        let start_id = commands[3];
+        let map = store.lock().unwrap();
+        
+        return match map.get(key) {
+          Some(RedisValue::Stream(stream)) => {
+            let mut result_entries = Vec::new();
+            
+            for entry in stream {
+              if is_id_greater_than(&entry.id, start_id) {
+                result_entries.push(entry);
+              }
+            }
+            
+            if result_entries.is_empty() {
+              return "*0\r\n".to_string(); // No entries found
+            }
+            
+            // Format as RESP array: [[stream_key, [[id1, [fields1]], [id2, [fields2]], ...]]]
+            let mut result = "*1\r\n".to_string(); // Array of 1 stream
+            result.push_str("*2\r\n"); // Stream array: [key, entries]
+            
+            // Stream key
+            result.push_str(&format!("${}\r\n{}\r\n", key.len(), key));
+            
+            // Entries array
+            result.push_str(&format!("*{}\r\n", result_entries.len()));
+            for entry in result_entries {
+              // Each entry: [id, [field1, value1, field2, value2, ...]]
+              result.push_str("*2\r\n");
+              
+              // Entry ID
+              result.push_str(&format!("${}\r\n{}\r\n", entry.id.len(), entry.id));
+              
+              // Fields array
+              result.push_str(&format!("*{}\r\n", entry.fields.len() * 2));
+              for (field_key, field_value) in &entry.fields {
+                result.push_str(&format!("${}\r\n{}\r\n", field_key.len(), field_key));
+                result.push_str(&format!("${}\r\n{}\r\n", field_value.len(), field_value));
+              }
+            }
+            
+            result
+          }
+          _ => "*0\r\n".to_string(), // Stream doesn't exist
+        }
+      }
+
       "+PONG\r\n".to_string()
     }
     // Unrecognized command: respond with default PONG
@@ -493,6 +546,7 @@ fn generate_stream_id(id_input: &str, existing_stream: Option<&RedisValue>) -> R
 
       for entry in stream {
         let entry_parts: Vec<&str> = entry.id.split('-').collect();
+
         if entry_parts.len() == 2 {
           if let (Ok(entry_ms), Ok(entry_seq)) = (entry_parts[0].parse::<u64>(), entry_parts[1].parse::<u64>()) {
             if entry_ms == current_ms {
@@ -533,7 +587,6 @@ fn generate_stream_id(id_input: &str, existing_stream: Option<&RedisValue>) -> R
   
   let ms_part = parts[0];
   let seq_part = parts[1];
-  
   // Parse milliseconds part
   let ms = ms_part.parse::<u64>().map_err(|_| "Invalid ID format".to_string())?;
   
@@ -604,6 +657,24 @@ fn generate_stream_id(id_input: &str, existing_stream: Option<&RedisValue>) -> R
     
     Ok(id_input.to_string())
   }
+}
+
+// Helper function to check if an ID is greater than another (exclusive)
+fn is_id_greater_than(entry_id: &str, reference_id: &str) -> bool {
+  let entry_parts: Vec<&str> = entry_id.split('-').collect();
+  let ref_parts: Vec<&str> = reference_id.split('-').collect();
+  
+  if entry_parts.len() != 2 || ref_parts.len() != 2 {
+    return false;
+  }
+  
+  let entry_ms = entry_parts[0].parse::<u64>().unwrap_or(0);
+  let entry_seq = entry_parts[1].parse::<u64>().unwrap_or(0);
+  let ref_ms = ref_parts[0].parse::<u64>().unwrap_or(0);
+  let ref_seq = ref_parts[1].parse::<u64>().unwrap_or(0);
+  
+  // Entry ID must be strictly greater than reference ID
+  entry_ms > ref_ms || (entry_ms == ref_ms && entry_seq > ref_seq)
 }
 
 // Helper function to check if an ID is within range (inclusive)
