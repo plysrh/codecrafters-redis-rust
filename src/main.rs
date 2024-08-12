@@ -26,7 +26,16 @@ struct BlockedClient {
   result: Arc<Mutex<Option<String>>>,
 }
 
+#[derive(Clone)]
+struct BlockedStreamClient {
+  keys: Vec<String>,
+  ids: Vec<String>,
+  condvar: Arc<Condvar>,
+  result: Arc<Mutex<Option<String>>>,
+}
+
 type BlockedClients = Arc<Mutex<VecDeque<BlockedClient>>>;
+type BlockedStreamClients = Arc<Mutex<VecDeque<BlockedStreamClient>>>;
 
 /// Parses RESP commands and generates appropriate responses
 /// 
@@ -36,7 +45,7 @@ type BlockedClients = Arc<Mutex<VecDeque<BlockedClient>>>;
 /// 
 /// # Returns
 /// String with formatted RESP response
-fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients) -> String {
+fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients) -> String {
   // Split input by RESP delimiters (\r\n)
   let lines: Vec<&str> = input.split("\r\n").collect();
 
@@ -422,9 +431,12 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           }
           _ => {
             // Create new stream
-            map.insert(key, RedisValue::Stream(vec![entry]));
+            map.insert(key.clone(), RedisValue::Stream(vec![entry]));
           }
         }
+        
+        // Notify blocked XREAD clients
+        notify_blocked_stream_clients(&key, &mut map, blocked_stream_clients);
         
         return format!("${}\r\n{}\r\n", actual_id.len(), actual_id);
       }
@@ -476,66 +488,131 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
       "+PONG\r\n".to_string()
     }
     "XREAD" => {
-      if commands.len() >= 4 && commands[1].to_uppercase() == "STREAMS" {
-        // Parse multiple streams: XREAD STREAMS key1 key2 ... id1 id2 ...
-        let streams_start = 2;
-        let total_args = commands.len() - 2; // Exclude XREAD and STREAMS
+      let mut cmd_idx = 1;
+      let mut timeout_ms: Option<u64> = None;
+      
+      // Check for BLOCK parameter
+      if commands.len() > cmd_idx && commands[cmd_idx].to_uppercase() == "BLOCK" {
+        cmd_idx += 1;
+
+        if commands.len() > cmd_idx {
+          timeout_ms = Some(commands[cmd_idx].parse::<u64>().unwrap_or(0));
+          cmd_idx += 1;
+        }
+      }
+      
+      if commands.len() >= cmd_idx + 3 && commands[cmd_idx].to_uppercase() == "STREAMS" {
+        cmd_idx += 1; // Skip STREAMS
+
+        let total_args = commands.len() - cmd_idx;
         
         if total_args % 2 != 0 {
-          return "+PONG\r\n".to_string(); // Invalid format
+          return "+PONG\r\n".to_string();
         }
         
         let num_streams = total_args / 2;
-        let keys = &commands[streams_start..streams_start + num_streams];
-        let ids = &commands[streams_start + num_streams..];
+        let keys = &commands[cmd_idx..cmd_idx + num_streams];
+        let ids = &commands[cmd_idx + num_streams..];
         
-        let map = store.lock().unwrap();
-        let mut result_streams = Vec::new();
-        
-        // Process each stream
-        for (i, key) in keys.iter().enumerate() {
-          if let Some(start_id) = ids.get(i) {
-            if let Some(RedisValue::Stream(stream)) = map.get(*key) {
-              let mut result_entries = Vec::new();
-              
-              for entry in stream {
-                if is_id_greater_than(&entry.id, start_id) {
-                  result_entries.push(entry);
+        // Helper function to check for new entries
+        let check_streams = || -> Option<String> {
+          let map = store.lock().unwrap();
+          let mut result_streams = Vec::new();
+          
+          for (i, key) in keys.iter().enumerate() {
+            if let Some(start_id) = ids.get(i) {
+              if let Some(RedisValue::Stream(stream)) = map.get(*key) {
+                let mut result_entries = Vec::new();
+                
+                for entry in stream {
+                  if is_id_greater_than(&entry.id, start_id) {
+                    result_entries.push(entry);
+                  }
+                }
+                
+                if !result_entries.is_empty() {
+                  result_streams.push((*key, result_entries));
                 }
               }
-              
-              if !result_entries.is_empty() {
-                result_streams.push((*key, result_entries));
+            }
+          }
+          
+          if result_streams.is_empty() {
+            return None;
+          }
+          
+          let mut result = format!("*{}\r\n", result_streams.len());
+          
+          for (key, entries) in result_streams {
+            result.push_str("*2\r\n");
+            result.push_str(&format!("${}\r\n{}\r\n", key.len(), key));
+            result.push_str(&format!("*{}\r\n", entries.len()));
+
+            for entry in entries {
+              result.push_str("*2\r\n");
+              result.push_str(&format!("${}\r\n{}\r\n", entry.id.len(), entry.id));
+              result.push_str(&format!("*{}\r\n", entry.fields.len() * 2));
+
+              for (field_key, field_value) in &entry.fields {
+                result.push_str(&format!("${}\r\n{}\r\n", field_key.len(), field_key));
+                result.push_str(&format!("${}\r\n{}\r\n", field_value.len(), field_value));
               }
             }
           }
+          
+          Some(result)
+        };
+        
+        // Check immediately for existing entries
+        if let Some(result) = check_streams() {
+          return result;
         }
         
-        if result_streams.is_empty() {
-          return "*0\r\n".to_string(); // No entries found in any stream
-        }
-        
-        // Format as RESP array: [[stream_key1, entries1], [stream_key2, entries2], ...]
-        let mut result = format!("*{}\r\n", result_streams.len());
-        
-        for (key, entries) in result_streams {
-          result.push_str("*2\r\n");
-          result.push_str(&format!("${}\r\n{}\r\n", key.len(), key));
-          result.push_str(&format!("*{}\r\n", entries.len()));
+        // If blocking and no entries found, wait
+        if let Some(timeout) = timeout_ms {
+          let condvar = Arc::new(Condvar::new());
+          let result = Arc::new(Mutex::new(None));
+          let blocked_client = BlockedStreamClient {
+            keys: keys.iter().map(|k| k.to_string()).collect(),
+            ids: ids.iter().map(|id| id.to_string()).collect(),
+            condvar: condvar.clone(),
+            result: result.clone(),
+          };
+          
+          {
+            let mut blocked = blocked_stream_clients.lock().unwrap();
 
-          for entry in entries {
-            result.push_str("*2\r\n");
-            result.push_str(&format!("${}\r\n{}\r\n", entry.id.len(), entry.id));
-            result.push_str(&format!("*{}\r\n", entry.fields.len() * 2));
+            blocked.push_back(blocked_client);
+          }
+          
+          let mut result_guard = result.lock().unwrap();
+          
+          if timeout == 0 {
+            while result_guard.is_none() {
+              result_guard = condvar.wait(result_guard).unwrap();
+            }
+            return result_guard.take().unwrap();
+          } else {
+            let timeout_duration = Duration::from_millis(timeout);
+            let (guard, timeout_result) = condvar.wait_timeout(result_guard, timeout_duration).unwrap();
+            
+            if timeout_result.timed_out() {
+              {
+                let mut blocked = blocked_stream_clients.lock().unwrap();
 
-            for (field_key, field_value) in &entry.fields {
-              result.push_str(&format!("${}\r\n{}\r\n", field_key.len(), field_key));
-              result.push_str(&format!("${}\r\n{}\r\n", field_value.len(), field_value));
+                blocked.retain(|client| !Arc::ptr_eq(&client.result, &result));
+              }
+
+              return "*-1\r\n".to_string();
+            } else if let Some(response) = guard.as_ref() {
+              return response.clone();
+            } else {
+              return "*-1\r\n".to_string();
             }
           }
+        } else {
+          return "*0\r\n".to_string();
         }
-        
-        return result;
       }
 
       "+PONG\r\n".to_string()
@@ -767,12 +844,70 @@ fn notify_blocked_clients(key: &str, map: &mut HashMap<String, RedisValue>, bloc
   }
 }
 
+// Helper function to notify blocked XREAD clients when stream entries are added
+fn notify_blocked_stream_clients(key: &str, map: &mut HashMap<String, RedisValue>, blocked_stream_clients: BlockedStreamClients) {
+  let mut blocked = blocked_stream_clients.lock().unwrap();
+  // Find clients waiting for this stream key
+  let mut to_notify = Vec::new();
+  
+  for (i, client) in blocked.iter().enumerate() {
+    if client.keys.contains(&key.to_string()) {
+      let key_idx = client.keys.iter().position(|k| k == key).unwrap();
+
+      if let Some(start_id) = client.ids.get(key_idx) {
+        if let Some(RedisValue::Stream(stream)) = map.get(key) {
+          let mut result_entries = Vec::new();
+          
+          for entry in stream {
+            if is_id_greater_than(&entry.id, start_id) {
+              result_entries.push(entry);
+            }
+          }
+          
+          if !result_entries.is_empty() {
+            let mut result = "*1\r\n*2\r\n".to_string();
+
+            result.push_str(&format!("${}\r\n{}\r\n", key.len(), key));
+            result.push_str(&format!("*{}\r\n", result_entries.len()));
+
+            for entry in result_entries {
+              result.push_str("*2\r\n");
+              result.push_str(&format!("${}\r\n{}\r\n", entry.id.len(), entry.id));
+              result.push_str(&format!("*{}\r\n", entry.fields.len() * 2));
+
+              for (field_key, field_value) in &entry.fields {
+                result.push_str(&format!("${}\r\n{}\r\n", field_key.len(), field_key));
+                result.push_str(&format!("${}\r\n{}\r\n", field_value.len(), field_value));
+              }
+            }
+            
+            to_notify.push((i, result));
+            break; // Only notify the first matching client
+          }
+        }
+      }
+    }
+  }
+  
+  // Notify clients (in reverse order to keep indices)
+  for (idx, response) in to_notify.into_iter().rev() {
+    let client = blocked.remove(idx).unwrap();
+    
+    {
+      let mut result = client.result.lock().unwrap();
+      *result = Some(response);
+    }
+    client.condvar.notify_one();
+  }
+}
+
 /// Main function: starts the Redis server
 fn main() {
   println!("Logs from your program will appear here!");
 
   let store = Arc::new(Mutex::new(HashMap::<String, RedisValue>::new()));
   let blocked_clients: BlockedClients = Arc::new(Mutex::new(VecDeque::new()));
+  let blocked_stream_clients: BlockedStreamClients = Arc::new(Mutex::new(VecDeque::new()));
   let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
 
   for stream in listener.incoming() {
@@ -782,6 +917,7 @@ fn main() {
 
         let store_clone = Arc::clone(&store);
         let blocked_clients_clone = Arc::clone(&blocked_clients);
+        let blocked_stream_clients_clone = Arc::clone(&blocked_stream_clients);
 
         thread::spawn(move || {
           let mut stream = stream;
@@ -795,7 +931,7 @@ fn main() {
                 // Convert bytes to string (handles invalid UTF-8)
                 let input = String::from_utf8_lossy(&buffer[..n]);                
                 // Process command and generate response
-                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone());
+                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone());
 
                 // Send response to client
                 stream.write_all(response.as_bytes()).unwrap();
