@@ -514,13 +514,31 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         let keys = &commands[cmd_idx..cmd_idx + num_streams];
         let ids = &commands[cmd_idx + num_streams..];
         
+        // Convert $ IDs to actual last IDs for blocking
+        let resolved_ids: Vec<String> = ids.iter().enumerate().map(|(i, id)| {
+          if *id == "$" {
+            if let Some(key) = keys.get(i) {
+              let map = store.lock().unwrap();
+              if let Some(RedisValue::Stream(stream)) = map.get(*key) {
+                if let Some(last_entry) = stream.last() {
+                  return last_entry.id.clone();
+                }
+              }
+            }
+
+            "0-0".to_string() // Default if stream doesn't exist
+          } else {
+            id.to_string()
+          }
+        }).collect();
+        
         // Helper function to check for new entries
         let check_streams = || -> Option<String> {
           let map = store.lock().unwrap();
           let mut result_streams = Vec::new();
           
           for (i, key) in keys.iter().enumerate() {
-            if let Some(start_id) = ids.get(i) {
+            if let Some(start_id) = resolved_ids.get(i) {
               if let Some(RedisValue::Stream(stream)) = map.get(*key) {
                 let mut result_entries = Vec::new();
                 
@@ -574,7 +592,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           let result = Arc::new(Mutex::new(None));
           let blocked_client = BlockedStreamClient {
             keys: keys.iter().map(|k| k.to_string()).collect(),
-            ids: ids.iter().map(|id| id.to_string()).collect(),
+            ids: resolved_ids.clone(),
             condvar: condvar.clone(),
             result: result.clone(),
           };
