@@ -45,7 +45,7 @@ type BlockedStreamClients = Arc<Mutex<VecDeque<BlockedStreamClient>>>;
 /// 
 /// # Returns
 /// String with formatted RESP response
-fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool) -> String {
+fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool, command_queue: &mut Vec<String>) -> String {
   // Split input by RESP delimiters (\r\n)
   let lines: Vec<&str> = input.split("\r\n").collect();
 
@@ -74,6 +74,8 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
 
   // Check if we're in a transaction and should queue commands
   if *in_transaction && !matches!(commands[0].to_uppercase().as_str(), "EXEC" | "MULTI") {
+    command_queue.push(input.to_string());
+
     return "+QUEUED\r\n".to_string();
   }
 
@@ -675,8 +677,22 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     "EXEC" => {
       if *in_transaction {
         *in_transaction = false;
+        
+        let mut responses = Vec::new();
 
-        "*0\r\n".to_string() // Empty array for empty transaction
+        for queued_command in command_queue.drain(..) {
+          let response = parse_and_respond(&queued_command, store.clone(), blocked_clients.clone(), blocked_stream_clients.clone(), &mut false, &mut Vec::new());
+
+          responses.push(response);
+        }
+        
+        let mut result = format!("*{}\r\n", responses.len());
+
+        for response in responses {
+          result.push_str(&response);
+        }
+
+        result
       } else {
         "-ERR EXEC without MULTI\r\n".to_string()
       }
@@ -986,6 +1002,7 @@ fn main() {
         thread::spawn(move || {
           let mut stream = stream;
           let mut in_transaction = false;
+          let mut command_queue = Vec::new();
 
           loop {
             let mut buffer = [0; 512]; // Buffer to receive data
@@ -996,7 +1013,7 @@ fn main() {
                 // Convert bytes to string (handles invalid UTF-8)
                 let input = String::from_utf8_lossy(&buffer[..n]);                
                 // Process command and generate response
-                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction);
+                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction, &mut command_queue);
 
                 // Send response to client
                 stream.write_all(response.as_bytes()).unwrap();
