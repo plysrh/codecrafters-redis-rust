@@ -45,7 +45,7 @@ type BlockedStreamClients = Arc<Mutex<VecDeque<BlockedStreamClient>>>;
 /// 
 /// # Returns
 /// String with formatted RESP response
-fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients) -> String {
+fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool) -> String {
   // Split input by RESP delimiters (\r\n)
   let lines: Vec<&str> = input.split("\r\n").collect();
 
@@ -662,8 +662,20 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
 
       "+PONG\r\n".to_string()
     }
-    "MULTI" => "+OK\r\n".to_string(),
-    "EXEC" => "-ERR EXEC without MULTI\r\n".to_string(),
+    "MULTI" => {
+      *in_transaction = true;
+  
+      "+OK\r\n".to_string()
+    }
+    "EXEC" => {
+      if *in_transaction {
+        *in_transaction = false;
+
+        "*0\r\n".to_string() // Empty array for empty transaction
+      } else {
+        "-ERR EXEC without MULTI\r\n".to_string()
+      }
+    }
     // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
   }
@@ -696,12 +708,12 @@ fn generate_stream_id(id_input: &str, existing_stream: Option<&RedisValue>) -> R
       if let Some(max_seq) = max_seq_for_ms {
         max_seq + 1
       } else {
-        0 // First entry for this millisecond
+        0
       }
     } else {
-      0 // Empty stream
+      0
     };
-    
+
     let generated_id = format!("{}-{}", current_ms, seq);
     
     // Check against existing entries (should always pass for current timestamp)
@@ -968,6 +980,7 @@ fn main() {
 
         thread::spawn(move || {
           let mut stream = stream;
+          let mut in_transaction = false;
 
           loop {
             let mut buffer = [0; 512]; // Buffer to receive data
@@ -978,7 +991,7 @@ fn main() {
                 // Convert bytes to string (handles invalid UTF-8)
                 let input = String::from_utf8_lossy(&buffer[..n]);                
                 // Process command and generate response
-                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone());
+                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction);
 
                 // Send response to client
                 stream.write_all(response.as_bytes()).unwrap();
