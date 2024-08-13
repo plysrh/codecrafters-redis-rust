@@ -72,6 +72,11 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     return "+PONG\r\n".to_string();
   }
 
+  // Check if we're in a transaction and should queue commands
+  if *in_transaction && !matches!(commands[0].to_uppercase().as_str(), "EXEC" | "MULTI") {
+    return "+QUEUED\r\n".to_string();
+  }
+
   match commands[0].to_uppercase().as_str() {
     "PING" => "+PONG\r\n".to_string(),
     "ECHO" => {
