@@ -708,6 +708,15 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         "-ERR DISCARD without MULTI\r\n".to_string()
       }
     }
+    "INFO" => {
+      if commands.len() > 1 && commands[1].to_uppercase() == "REPLICATION" {
+        let info = "role:master";
+
+        format!("${}\r\n{}\r\n", info.len(), info)
+      } else {
+        "+PONG\r\n".to_string()
+      }
+    }
     // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
   }
