@@ -73,7 +73,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
   }
 
   // Check if we're in a transaction and should queue commands
-  if *in_transaction && !matches!(commands[0].to_uppercase().as_str(), "EXEC" | "MULTI") {
+  if *in_transaction && !matches!(commands[0].to_uppercase().as_str(), "EXEC" | "MULTI" | "DISCARD") {
     command_queue.push(input.to_string());
 
     return "+QUEUED\r\n".to_string();
@@ -695,6 +695,17 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         result
       } else {
         "-ERR EXEC without MULTI\r\n".to_string()
+      }
+    }
+    "DISCARD" => {
+      if *in_transaction {
+        *in_transaction = false;
+
+        command_queue.clear();
+
+        "+OK\r\n".to_string()
+      } else {
+        "-ERR DISCARD without MULTI\r\n".to_string()
       }
     }
     // Unrecognized command: respond with default PONG
