@@ -996,10 +996,24 @@ fn notify_blocked_stream_clients(key: &str, map: &mut HashMap<String, RedisValue
 fn main() {
   println!("Logs from your program will appear here!");
 
+  // Parse command line arguments for port
+  let args: Vec<String> = std::env::args().collect();
+  let mut port = 6379; // Default port
+  
+  // Look for --port flag
+  for i in 0..args.len() {
+    if args[i] == "--port" && i + 1 < args.len() {
+      if let Ok(p) = args[i + 1].parse::<u16>() {
+        port = p;
+      }
+      break;
+    }
+  }
+
   let store = Arc::new(Mutex::new(HashMap::<String, RedisValue>::new()));
   let blocked_clients: BlockedClients = Arc::new(Mutex::new(VecDeque::new()));
   let blocked_stream_clients: BlockedStreamClients = Arc::new(Mutex::new(VecDeque::new()));
-  let listener = TcpListener::bind("127.0.0.1:6379").unwrap();
+  let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
 
   for stream in listener.incoming() {
     match stream {
