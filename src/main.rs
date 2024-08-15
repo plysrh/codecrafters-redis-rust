@@ -1013,6 +1013,8 @@ fn main() {
   let args: Vec<String> = std::env::args().collect();
   let mut port = 6379; // Default port
   let mut is_replica = false;
+  let mut master_host = String::new();
+  let mut master_port = 6379;
   
   // Look for --port and --replicaof flags
   for i in 0..args.len() {
@@ -1022,12 +1024,35 @@ fn main() {
       }
     } else if args[i] == "--replicaof" && i + 1 < args.len() {
       is_replica = true;
+
+      let master_info = &args[i + 1];
+      let parts: Vec<&str> = master_info.split_whitespace().collect();
+
+      if parts.len() == 2 {
+        master_host = parts[0].to_string();
+
+        if let Ok(p) = parts[1].parse::<u16>() {
+          master_port = p;
+        }
+      }
     }
   }
 
   let store = Arc::new(Mutex::new(HashMap::<String, RedisValue>::new()));
   let blocked_clients: BlockedClients = Arc::new(Mutex::new(VecDeque::new()));
   let blocked_stream_clients: BlockedStreamClients = Arc::new(Mutex::new(VecDeque::new()));
+  
+  // If this is a replica, connect to master and send PING
+  if is_replica {
+    let master_addr = format!("{}:{}", master_host, master_port);
+  
+    if let Ok(mut master_stream) = std::net::TcpStream::connect(&master_addr) {
+      // Send PING command as RESP array
+      let ping_command = "*1\r\n$4\r\nPING\r\n";
+      let _ = master_stream.write_all(ping_command.as_bytes());
+    }
+  }
+  
   let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
 
   for stream in listener.incoming() {
