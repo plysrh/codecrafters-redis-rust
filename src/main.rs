@@ -45,7 +45,7 @@ type BlockedStreamClients = Arc<Mutex<VecDeque<BlockedStreamClient>>>;
 /// 
 /// # Returns
 /// String with formatted RESP response
-fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool, command_queue: &mut Vec<String>) -> String {
+fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool, command_queue: &mut Vec<String>, is_replica: bool) -> String {
   // Split input by RESP delimiters (\r\n)
   let lines: Vec<&str> = input.split("\r\n").collect();
 
@@ -681,7 +681,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         let mut responses = Vec::new();
 
         for queued_command in command_queue.drain(..) {
-          let response = parse_and_respond(&queued_command, store.clone(), blocked_clients.clone(), blocked_stream_clients.clone(), &mut false, &mut Vec::new());
+          let response = parse_and_respond(&queued_command, store.clone(), blocked_clients.clone(), blocked_stream_clients.clone(), &mut false, &mut Vec::new(), is_replica);
 
           responses.push(response);
         }
@@ -710,7 +710,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     }
     "INFO" => {
       if commands.len() > 1 && commands[1].to_uppercase() == "REPLICATION" {
-        let info = "role:master";
+        let info = if is_replica { "role:slave" } else { "role:master" };
 
         format!("${}\r\n{}\r\n", info.len(), info)
       } else {
@@ -1005,17 +1005,19 @@ fn notify_blocked_stream_clients(key: &str, map: &mut HashMap<String, RedisValue
 fn main() {
   println!("Logs from your program will appear here!");
 
-  // Parse command line arguments for port
+  // Parse command line arguments for port and replicaof
   let args: Vec<String> = std::env::args().collect();
   let mut port = 6379; // Default port
+  let mut is_replica = false;
   
-  // Look for --port flag
+  // Look for --port and --replicaof flags
   for i in 0..args.len() {
     if args[i] == "--port" && i + 1 < args.len() {
       if let Ok(p) = args[i + 1].parse::<u16>() {
         port = p;
       }
-      break;
+    } else if args[i] == "--replicaof" && i + 1 < args.len() {
+      is_replica = true;
     }
   }
 
@@ -1047,7 +1049,7 @@ fn main() {
                 // Convert bytes to string (handles invalid UTF-8)
                 let input = String::from_utf8_lossy(&buffer[..n]);                
                 // Process command and generate response
-                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction, &mut command_queue);
+                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction, &mut command_queue, is_replica);
 
                 // Send response to client
                 stream.write_all(response.as_bytes()).unwrap();
