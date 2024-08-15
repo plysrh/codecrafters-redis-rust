@@ -710,7 +710,11 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     }
     "INFO" => {
       if commands.len() > 1 && commands[1].to_uppercase() == "REPLICATION" {
-        let info = if is_replica { "role:slave" } else { "role:master" };
+        let info = if is_replica {
+          "role:slave".to_string()
+        } else {
+          "role:master\r\nmaster_replid:8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb\r\nmaster_repl_offset:0".to_string()
+        };
 
         format!("${}\r\n{}\r\n", info.len(), info)
       } else {
