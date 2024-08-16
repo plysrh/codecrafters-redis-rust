@@ -721,6 +721,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         "+PONG\r\n".to_string()
       }
     }
+    "REPLCONF" => "+OK\r\n".to_string(),
     // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
   }
