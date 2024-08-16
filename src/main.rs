@@ -1042,7 +1042,7 @@ fn main() {
   let blocked_clients: BlockedClients = Arc::new(Mutex::new(VecDeque::new()));
   let blocked_stream_clients: BlockedStreamClients = Arc::new(Mutex::new(VecDeque::new()));
   
-  // If this is a replica, connect to master and send PING
+  // If this is a replica, connect to master and send handshake commands
   if is_replica {
     let master_addr = format!("{}:{}", master_host, master_port);
   
@@ -1050,6 +1050,20 @@ fn main() {
       // Send PING command as RESP array
       let ping_command = "*1\r\n$4\r\nPING\r\n";
       let _ = master_stream.write_all(ping_command.as_bytes());
+      // Read PING response
+      let mut buffer = [0; 1024];
+      let _ = master_stream.read(&mut buffer);
+      // Send REPLCONF listening-port command
+      let port_str = port.to_string();
+      let replconf_port = format!("*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n${}\r\n{}\r\n", port_str.len(), port_str);
+      let _ = master_stream.write_all(replconf_port.as_bytes());     
+      // Read REPLCONF response
+      let _ = master_stream.read(&mut buffer);
+      // Send REPLCONF capa psync2 command
+      let replconf_capa = "*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n";
+      let _ = master_stream.write_all(replconf_capa.as_bytes());
+      // Read REPLCONF response
+      let _ = master_stream.read(&mut buffer);
     }
   }
   
