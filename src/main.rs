@@ -1064,6 +1064,11 @@ fn main() {
       let _ = master_stream.write_all(replconf_capa.as_bytes());
       // Read REPLCONF response
       let _ = master_stream.read(&mut buffer);
+      // Send PSYNC command
+      let psync_command = "*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n";
+      let _ = master_stream.write_all(psync_command.as_bytes());
+      // Read PSYNC response
+      let _ = master_stream.read(&mut buffer);
     }
   }
   
