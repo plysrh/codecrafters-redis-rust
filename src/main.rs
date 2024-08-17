@@ -722,6 +722,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
       }
     }
     "REPLCONF" => "+OK\r\n".to_string(),
+    "PSYNC" => "+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n".to_string(),
     // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
   }
