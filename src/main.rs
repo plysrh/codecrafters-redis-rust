@@ -815,7 +815,15 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         "+PONG\r\n".to_string()
       }
     }
-    "REPLCONF" => "+OK\r\n".to_string(),
+    "REPLCONF" => {
+      if commands.len() > 1 && commands[1].to_uppercase() == "GETACK" {
+        // Replica should respond to GETACK with ACK and offset
+        if *is_replica_connection {
+          return "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n".to_string();
+        }
+      }
+      "+OK\r\n".to_string()
+    }
     "PSYNC" => {
       if let Some(tcp_stream) = stream {
         // Send FULLRESYNC response first
@@ -1208,7 +1216,12 @@ fn main() {
               // Parse and process multiple commands that might be in one TCP segment
               let commands = parse_multiple_commands(&input);
               for command in commands {
-                let _ = parse_and_respond(&command, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut false, &mut Vec::new(), true, None, replica_connections_clone.clone(), &mut is_replica_connection);
+                let response = parse_and_respond(&command, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut false, &mut Vec::new(), true, None, replica_connections_clone.clone(), &mut is_replica_connection);
+
+                // Send response back to master only for REPLCONF GETACK
+                if !response.is_empty() {
+                  let _ = master_stream.write_all(response.as_bytes());
+                }
               }
             }
             Err(_) => break, // Network error
