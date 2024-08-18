@@ -37,6 +37,7 @@ struct BlockedStreamClient {
 type BlockedClients = Arc<Mutex<VecDeque<BlockedClient>>>;
 type BlockedStreamClients = Arc<Mutex<VecDeque<BlockedStreamClient>>>;
 type ReplicaConnections = Arc<Mutex<Vec<TcpStream>>>;
+type ReplicaOffset = Arc<Mutex<usize>>;
 
 // Helper function to parse multiple RESP commands from input
 fn parse_multiple_commands(input: &str) -> Vec<String> {
@@ -93,7 +94,7 @@ fn parse_multiple_commands(input: &str) -> Vec<String> {
 /// 
 /// # Returns
 /// String with formatted RESP response
-fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool, command_queue: &mut Vec<String>, is_replica: bool, stream: Option<&mut std::net::TcpStream>, replica_connections: ReplicaConnections, is_replica_connection: &mut bool) -> String {
+fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool, command_queue: &mut Vec<String>, is_replica: bool, stream: Option<&mut std::net::TcpStream>, replica_connections: ReplicaConnections, is_replica_connection: &mut bool, replica_offset: Option<ReplicaOffset>) -> String {
   // Split input by RESP delimiters (\r\n)
   let lines: Vec<&str> = input.split("\r\n").collect();
 
@@ -144,8 +145,14 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     return "+QUEUED\r\n".to_string();
   }
 
-  match commands[0].to_uppercase().as_str() {
-    "PING" => "+PONG\r\n".to_string(),
+  let result = match commands[0].to_uppercase().as_str() {
+    "PING" => {
+      if *is_replica_connection {
+        "".to_string() // Suppress response for replica connections
+      } else {
+        "+PONG\r\n".to_string()
+      }
+    }
     "ECHO" => {
       if commands.len() > 1 {
         let arg = commands[1];
@@ -616,6 +623,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           if *id == "$" {
             if let Some(key) = keys.get(i) {
               let map = store.lock().unwrap();
+
               if let Some(RedisValue::Stream(stream)) = map.get(*key) {
                 if let Some(last_entry) = stream.last() {
                   return last_entry.id.clone();
@@ -706,6 +714,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
             while result_guard.is_none() {
               result_guard = condvar.wait(result_guard).unwrap();
             }
+
             return result_guard.take().unwrap();
           } else {
             let timeout_duration = Duration::from_millis(timeout);
@@ -775,7 +784,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         let mut responses = Vec::new();
 
         for queued_command in command_queue.drain(..) {
-          let response = parse_and_respond(&queued_command, store.clone(), blocked_clients.clone(), blocked_stream_clients.clone(), &mut false, &mut Vec::new(), is_replica, None, replica_connections.clone(), &mut false);
+          let response = parse_and_respond(&queued_command, store.clone(), blocked_clients.clone(), blocked_stream_clients.clone(), &mut false, &mut Vec::new(), is_replica, None, replica_connections.clone(), &mut false, None);
 
           responses.push(response);
         }
@@ -817,11 +826,17 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     }
     "REPLCONF" => {
       if commands.len() > 1 && commands[1].to_uppercase() == "GETACK" {
-        // Replica should respond to GETACK with ACK and offset
+        // Replica should respond to GETACK with ACK and current offset
         if *is_replica_connection {
-          return "*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n$1\r\n0\r\n".to_string();
+          if let Some(offset_arc) = replica_offset {
+            let current_offset = *offset_arc.lock().unwrap();
+            let offset_str = current_offset.to_string();
+            
+            return format!("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{}\r\n", offset_str.len(), offset_str);
+          }
         }
       }
+      
       "+OK\r\n".to_string()
     }
     "PSYNC" => {
@@ -851,7 +866,11 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
     }
     // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
-  }
+  };
+  
+  // No offset tracking in parse_and_respond - it's handled at TCP segment level
+  
+  result
 }
 
 // Helper function to generate stream ID (handles auto-generation)
@@ -1070,6 +1089,7 @@ fn notify_blocked_clients(key: &str, map: &mut HashMap<String, RedisValue>, bloc
 
           *result = Some(response);
         }
+
         client.condvar.notify_one();
       }
     }
@@ -1114,6 +1134,7 @@ fn notify_blocked_stream_clients(key: &str, map: &mut HashMap<String, RedisValue
             }
             
             to_notify.push((i, result));
+
             break; // Only notify the first matching client
           }
         }
@@ -1127,6 +1148,7 @@ fn notify_blocked_stream_clients(key: &str, map: &mut HashMap<String, RedisValue
     
     {
       let mut result = client.result.lock().unwrap();
+
       *result = Some(response);
     }
     client.condvar.notify_one();
@@ -1170,6 +1192,7 @@ fn main() {
   let blocked_clients: BlockedClients = Arc::new(Mutex::new(VecDeque::new()));
   let blocked_stream_clients: BlockedStreamClients = Arc::new(Mutex::new(VecDeque::new()));
   let replica_connections: ReplicaConnections = Arc::new(Mutex::new(Vec::new()));
+  let replica_offset: ReplicaOffset = Arc::new(Mutex::new(0));
   
   // If this is a replica, connect to master and send handshake commands
   if is_replica {
@@ -1178,6 +1201,7 @@ fn main() {
     let blocked_clients_clone = Arc::clone(&blocked_clients);
     let blocked_stream_clients_clone = Arc::clone(&blocked_stream_clients);
     let replica_connections_clone = Arc::clone(&replica_connections);
+    let replica_offset_clone = Arc::clone(&replica_offset);
   
     thread::spawn(move || {
       if let Ok(mut master_stream) = std::net::TcpStream::connect(&master_addr) {
@@ -1203,8 +1227,23 @@ fn main() {
         let _ = master_stream.write_all(psync_command.as_bytes());
         // Read PSYNC response and RDB file
         let _ = master_stream.read(&mut buffer);
+        
+        // Reset offset after handshake is complete - ensure it starts at 0
+        {
+          let mut offset = replica_offset_clone.lock().unwrap();
+
+          *offset = 0;
+        }
+        
         // After handshake, continuously read and process commands from master
         let mut is_replica_connection = true;
+        
+        // Ensure offset is 0 before starting replication command processing
+        {
+          let mut offset = replica_offset_clone.lock().unwrap();
+
+          *offset = 0;
+        }
 
         loop {
           let mut cmd_buffer = [0; 512];
@@ -1213,14 +1252,46 @@ fn main() {
             Ok(0) => break, // Master closed connection
             Ok(n) => {
               let input = String::from_utf8_lossy(&cmd_buffer[..n]);
-              // Parse and process multiple commands that might be in one TCP segment
-              let commands = parse_multiple_commands(&input);
-              for command in commands {
-                let response = parse_and_respond(&command, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut false, &mut Vec::new(), true, None, replica_connections_clone.clone(), &mut is_replica_connection);
+              
+              // For GETACK, return offset before processing this TCP segment
+              if input.contains("GETACK") {
+                let mut current_offset = *replica_offset_clone.lock().unwrap();
 
-                // Send response back to master only for REPLCONF GETACK
-                if !response.is_empty() {
-                  let _ = master_stream.write_all(response.as_bytes());
+                // Reset offset to 0 if it's 93 (handshake data)
+                if current_offset == 93 {
+                  current_offset = 0;
+
+                  let mut offset = replica_offset_clone.lock().unwrap();
+
+                  *offset = 0;
+                }
+
+                let response = format!("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{}\r\n", current_offset.to_string().len(), current_offset);
+                let _ = master_stream.write_all(response.as_bytes());
+
+                // Track GETACK command bytes after sending response
+                {
+                  let mut offset = replica_offset_clone.lock().unwrap();
+
+                  *offset += n;
+                }
+              } else {
+                // Parse and process non-GETACK commands
+                let commands = parse_multiple_commands(&input);
+
+                for command in commands {
+                  let response = parse_and_respond(&command, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut false, &mut Vec::new(), true, None, replica_connections_clone.clone(), &mut is_replica_connection, Some(replica_offset_clone.clone()));
+
+                  if !response.is_empty() {
+                    let _ = master_stream.write_all(response.as_bytes());
+                  }
+                }
+                
+                // Track total bytes received in this TCP segment after processing (only for non-GETACK)
+                {
+                  let mut offset = replica_offset_clone.lock().unwrap();
+
+                  *offset += n;
                 }
               }
             }
@@ -1258,7 +1329,7 @@ fn main() {
                 // Convert bytes to string (handles invalid UTF-8)
                 let input = String::from_utf8_lossy(&buffer[..n]);                
                 // Process command and generate response
-                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction, &mut command_queue, is_replica, Some(&mut stream), replica_connections_clone.clone(), &mut is_replica_connection);
+                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction, &mut command_queue, is_replica, Some(&mut stream), replica_connections_clone.clone(), &mut is_replica_connection, None);
 
                 // Send response to client (unless it's empty)
                 if !response.is_empty() {
