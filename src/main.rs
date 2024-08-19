@@ -36,6 +36,7 @@ struct BlockedStreamClient {
 
 type BlockedClients = Arc<Mutex<VecDeque<BlockedClient>>>;
 type BlockedStreamClients = Arc<Mutex<VecDeque<BlockedStreamClient>>>;
+type ReplicaConnections = Arc<Mutex<Vec<TcpStream>>>;
 
 /// Parses RESP commands and generates appropriate responses
 /// 
@@ -45,7 +46,7 @@ type BlockedStreamClients = Arc<Mutex<VecDeque<BlockedStreamClient>>>;
 /// 
 /// # Returns
 /// String with formatted RESP response
-fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool, command_queue: &mut Vec<String>, is_replica: bool, stream: Option<&mut std::net::TcpStream>) -> String {
+fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool, command_queue: &mut Vec<String>, is_replica: bool, stream: Option<&mut std::net::TcpStream>, replica_connections: ReplicaConnections, is_replica_connection: &mut bool) -> String {
   // Split input by RESP delimiters (\r\n)
   let lines: Vec<&str> = input.split("\r\n").collect();
 
@@ -71,6 +72,23 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
   if commands.is_empty() {
     return "+PONG\r\n".to_string();
   }
+
+  // Helper function to check if command is a write command
+  let is_write_command = |cmd: &str| -> bool {
+    matches!(cmd.to_uppercase().as_str(), "SET" | "INCR" | "RPUSH" | "LPUSH" | "LPOP" | "XADD")
+  };
+
+  // Propagate write commands to replicas (only if we're not a replica ourselves)
+  if !is_replica && is_write_command(&commands[0]) {
+    let mut replicas = replica_connections.lock().unwrap();
+
+    for replica in replicas.iter_mut() {
+      let _ = replica.write_all(input.as_bytes());
+    }
+  }
+
+  // If this is a replica connection processing a write command, suppress response
+  let should_suppress_response = *is_replica_connection && is_write_command(&commands[0]);
 
   // Check if we're in a transaction and should queue commands
   if *in_transaction && !matches!(commands[0].to_uppercase().as_str(), "EXEC" | "MULTI" | "DISCARD") {
@@ -114,7 +132,11 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
 
         map.insert(key, RedisValue::String(value, expiry));
 
-        return "+OK\r\n".to_string()
+        return if should_suppress_response {
+          "".to_string()
+        } else {
+          "+OK\r\n".to_string()
+        }
       }
 
       "+PONG\r\n".to_string()
@@ -157,14 +179,24 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         let result = match map.get_mut(&key) {
           Some(RedisValue::List(list)) => {
             list.extend(elements);
-            format!(":{}\r\n", list.len())
+
+            if should_suppress_response {
+              "".to_string()
+            } else {
+              format!(":{}\r\n", list.len())
+            }
           }
           _ => {
             let new_list = elements;
             let len = new_list.len();
 
             map.insert(key.clone(), RedisValue::List(new_list));
-            format!(":{}\r\n", len)
+
+            if should_suppress_response {
+              "".to_string()
+            } else {
+              format!(":{}\r\n", len)
+            }
           }
         };
         
@@ -188,14 +220,19 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
               list.insert(0, element);
             }
 
-            format!(":{}\r\n", list.len())
+            if should_suppress_response { "".to_string() } else { format!(":{}\r\n", list.len()) }
           }
           _ => {
             let new_list: Vec<String> = elements.into_iter().rev().collect();
             let len = new_list.len();
 
             map.insert(key.clone(), RedisValue::List(new_list));
-            format!(":{}\r\n", len)
+
+            if should_suppress_response {
+              "".to_string()
+            } else {
+              format!(":{}\r\n", len)
+            }
           }
         };
         
@@ -294,7 +331,9 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
                 removed_elements.push(list.remove(0));
               }
               
-              if count == 1 {
+              if should_suppress_response {
+                "".to_string()
+              } else if count == 1 {
                 // Single element: return as bulk string
                 let element = &removed_elements[0];
 
@@ -445,7 +484,11 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         // Notify blocked XREAD clients
         notify_blocked_stream_clients(&key, &mut map, blocked_stream_clients);
         
-        return format!("${}\r\n{}\r\n", actual_id.len(), actual_id);
+        return if should_suppress_response {
+          "".to_string()
+        } else {
+          format!("${}\r\n{}\r\n", actual_id.len(), actual_id)
+        };
       }
 
       "+PONG\r\n".to_string()
@@ -654,7 +697,11 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
 
               *value = new_value.clone();
 
-              format!(":{}\r\n", num + 1)
+              if should_suppress_response {
+                "".to_string()
+              } else {
+                format!(":{}\r\n", num + 1)
+              }
             } else {
               "-ERR value is not an integer or out of range\r\n".to_string()
             }
@@ -662,7 +709,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
           _ => {
             // Key doesn't exist, create it with value 1
             map.insert(key, RedisValue::String("1".to_string(), None));
-            ":1\r\n".to_string()
+            if should_suppress_response { "".to_string() } else { ":1\r\n".to_string() }
           }
         }
       }
@@ -681,7 +728,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         let mut responses = Vec::new();
 
         for queued_command in command_queue.drain(..) {
-          let response = parse_and_respond(&queued_command, store.clone(), blocked_clients.clone(), blocked_stream_clients.clone(), &mut false, &mut Vec::new(), is_replica, None);
+          let response = parse_and_respond(&queued_command, store.clone(), blocked_clients.clone(), blocked_stream_clients.clone(), &mut false, &mut Vec::new(), is_replica, None, replica_connections.clone(), &mut false);
 
           responses.push(response);
         }
@@ -732,6 +779,15 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         let rdb_header = format!("${}\r\n", empty_rdb.len());
         let _ = tcp_stream.write_all(rdb_header.as_bytes());
         let _ = tcp_stream.write_all(&empty_rdb);
+        
+        // Store replica connection for command propagation
+        if let Ok(cloned_stream) = tcp_stream.try_clone() {
+          let mut replicas = replica_connections.lock().unwrap();
+          replicas.push(cloned_stream);
+        }
+        
+        // Mark this connection as a replica connection
+        *is_replica_connection = true;
         
         "".to_string() // Return empty string since we already sent the response
       } else {
@@ -1058,6 +1114,7 @@ fn main() {
   let store = Arc::new(Mutex::new(HashMap::<String, RedisValue>::new()));
   let blocked_clients: BlockedClients = Arc::new(Mutex::new(VecDeque::new()));
   let blocked_stream_clients: BlockedStreamClients = Arc::new(Mutex::new(VecDeque::new()));
+  let replica_connections: ReplicaConnections = Arc::new(Mutex::new(Vec::new()));
   
   // If this is a replica, connect to master and send handshake commands
   if is_replica {
@@ -1099,11 +1156,13 @@ fn main() {
         let store_clone = Arc::clone(&store);
         let blocked_clients_clone = Arc::clone(&blocked_clients);
         let blocked_stream_clients_clone = Arc::clone(&blocked_stream_clients);
+        let replica_connections_clone = Arc::clone(&replica_connections);
 
         thread::spawn(move || {
           let mut stream = stream;
           let mut in_transaction = false;
           let mut command_queue = Vec::new();
+          let mut is_replica_connection = false;
 
           loop {
             let mut buffer = [0; 512]; // Buffer to receive data
@@ -1114,10 +1173,12 @@ fn main() {
                 // Convert bytes to string (handles invalid UTF-8)
                 let input = String::from_utf8_lossy(&buffer[..n]);                
                 // Process command and generate response
-                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction, &mut command_queue, is_replica, Some(&mut stream));
+                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction, &mut command_queue, is_replica, Some(&mut stream), replica_connections_clone.clone(), &mut is_replica_connection);
 
-                // Send response to client
-                stream.write_all(response.as_bytes()).unwrap();
+                // Send response to client (unless it's empty)
+                if !response.is_empty() {
+                  stream.write_all(response.as_bytes()).unwrap();
+                }
               }
               Err(_) => break, // Network error, close connection
             }
