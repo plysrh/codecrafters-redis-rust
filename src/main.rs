@@ -45,7 +45,7 @@ type BlockedStreamClients = Arc<Mutex<VecDeque<BlockedStreamClient>>>;
 /// 
 /// # Returns
 /// String with formatted RESP response
-fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool, command_queue: &mut Vec<String>, is_replica: bool) -> String {
+fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>, blocked_clients: BlockedClients, blocked_stream_clients: BlockedStreamClients, in_transaction: &mut bool, command_queue: &mut Vec<String>, is_replica: bool, stream: Option<&mut std::net::TcpStream>) -> String {
   // Split input by RESP delimiters (\r\n)
   let lines: Vec<&str> = input.split("\r\n").collect();
 
@@ -681,7 +681,7 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
         let mut responses = Vec::new();
 
         for queued_command in command_queue.drain(..) {
-          let response = parse_and_respond(&queued_command, store.clone(), blocked_clients.clone(), blocked_stream_clients.clone(), &mut false, &mut Vec::new(), is_replica);
+          let response = parse_and_respond(&queued_command, store.clone(), blocked_clients.clone(), blocked_stream_clients.clone(), &mut false, &mut Vec::new(), is_replica, None);
 
           responses.push(response);
         }
@@ -722,7 +722,22 @@ fn parse_and_respond(input: &str, store: Arc<Mutex<HashMap<String, RedisValue>>>
       }
     }
     "REPLCONF" => "+OK\r\n".to_string(),
-    "PSYNC" => "+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n".to_string(),
+    "PSYNC" => {
+      if let Some(tcp_stream) = stream {
+        // Send FULLRESYNC response first
+        let fullresync_response = "+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n";
+        let _ = tcp_stream.write_all(fullresync_response.as_bytes());
+        // Send empty RDB file
+        let empty_rdb = vec![0x52, 0x45, 0x44, 0x49, 0x53, 0x30, 0x30, 0x31, 0x31, 0xfa, 0x09, 0x72, 0x65, 0x64, 0x69, 0x73, 0x2d, 0x76, 0x65, 0x72, 0x05, 0x37, 0x2e, 0x32, 0x2e, 0x30, 0xfa, 0x0a, 0x72, 0x65, 0x64, 0x69, 0x73, 0x2d, 0x62, 0x69, 0x74, 0x73, 0xc0, 0x40, 0xfa, 0x05, 0x63, 0x74, 0x69, 0x6d, 0x65, 0xc2, 0x6d, 0x08, 0xbc, 0x65, 0xfa, 0x08, 0x75, 0x73, 0x65, 0x64, 0x2d, 0x6d, 0x65, 0x6d, 0xc2, 0xb0, 0xc4, 0x10, 0x00, 0xfa, 0x08, 0x61, 0x6f, 0x66, 0x2d, 0x62, 0x61, 0x73, 0x65, 0xc0, 0x00, 0xff, 0xf0, 0x6e, 0x3b, 0xfe, 0xc0, 0xff, 0x5a, 0xa2];
+        let rdb_header = format!("${}\r\n", empty_rdb.len());
+        let _ = tcp_stream.write_all(rdb_header.as_bytes());
+        let _ = tcp_stream.write_all(&empty_rdb);
+        
+        "".to_string() // Return empty string since we already sent the response
+      } else {
+        "+FULLRESYNC 8371b4fb1155b71f4a04d3e1bc3e18c4a990aeeb 0\r\n".to_string()
+      }
+    }
     // Unrecognized command: respond with default PONG
     _ => "+PONG\r\n".to_string(),
   }
@@ -1099,7 +1114,7 @@ fn main() {
                 // Convert bytes to string (handles invalid UTF-8)
                 let input = String::from_utf8_lossy(&buffer[..n]);                
                 // Process command and generate response
-                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction, &mut command_queue, is_replica);
+                let response = parse_and_respond(&input, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut in_transaction, &mut command_queue, is_replica, Some(&mut stream));
 
                 // Send response to client
                 stream.write_all(response.as_bytes()).unwrap();
