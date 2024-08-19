@@ -1269,12 +1269,7 @@ fn main() {
                 let response = format!("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{}\r\n", current_offset.to_string().len(), current_offset);
                 let _ = master_stream.write_all(response.as_bytes());
 
-                // Track GETACK command bytes after sending response
-                {
-                  let mut offset = replica_offset_clone.lock().unwrap();
-
-                  *offset += n;
-                }
+                // Don't track GETACK bytes - it's a query command, not a write command
               } else {
                 // Parse and process non-GETACK commands
                 let commands = parse_multiple_commands(&input);
