@@ -38,6 +38,53 @@ type BlockedClients = Arc<Mutex<VecDeque<BlockedClient>>>;
 type BlockedStreamClients = Arc<Mutex<VecDeque<BlockedStreamClient>>>;
 type ReplicaConnections = Arc<Mutex<Vec<TcpStream>>>;
 
+// Helper function to parse multiple RESP commands from input
+fn parse_multiple_commands(input: &str) -> Vec<String> {
+  let mut commands = Vec::new();
+  let lines: Vec<&str> = input.split("\r\n").collect();
+  let mut i = 0;
+  
+  while i < lines.len() {
+    if lines[i].starts_with('*') {
+      // Start of a new command
+      if let Ok(arg_count) = lines[i][1..].parse::<usize>() {
+        let mut command_lines = vec![lines[i]];
+
+        i += 1;
+        
+        let mut args_found = 0;
+
+        while i < lines.len() && args_found < arg_count {
+          if lines[i].starts_with('$') {
+            command_lines.push(lines[i]);
+
+            if i + 1 < lines.len() {
+              command_lines.push(lines[i + 1]);
+
+              i += 2;
+              args_found += 1;
+            } else {
+              break;
+            }
+          } else {
+            i += 1;
+          }
+        }
+        
+        if args_found == arg_count {
+          commands.push(command_lines.join("\r\n") + "\r\n");
+        }
+      } else {
+        i += 1;
+      }
+    } else {
+      i += 1;
+    }
+  }
+  
+  commands
+}
+
 /// Parses RESP commands and generates appropriate responses
 /// 
 /// # Arguments
@@ -1119,31 +1166,56 @@ fn main() {
   // If this is a replica, connect to master and send handshake commands
   if is_replica {
     let master_addr = format!("{}:{}", master_host, master_port);
+    let store_clone = Arc::clone(&store);
+    let blocked_clients_clone = Arc::clone(&blocked_clients);
+    let blocked_stream_clients_clone = Arc::clone(&blocked_stream_clients);
+    let replica_connections_clone = Arc::clone(&replica_connections);
   
-    if let Ok(mut master_stream) = std::net::TcpStream::connect(&master_addr) {
-      // Send PING command as RESP array
-      let ping_command = "*1\r\n$4\r\nPING\r\n";
-      let _ = master_stream.write_all(ping_command.as_bytes());
-      // Read PING response
-      let mut buffer = [0; 1024];
-      let _ = master_stream.read(&mut buffer);
-      // Send REPLCONF listening-port command
-      let port_str = port.to_string();
-      let replconf_port = format!("*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n${}\r\n{}\r\n", port_str.len(), port_str);
-      let _ = master_stream.write_all(replconf_port.as_bytes());     
-      // Read REPLCONF response
-      let _ = master_stream.read(&mut buffer);
-      // Send REPLCONF capa psync2 command
-      let replconf_capa = "*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n";
-      let _ = master_stream.write_all(replconf_capa.as_bytes());
-      // Read REPLCONF response
-      let _ = master_stream.read(&mut buffer);
-      // Send PSYNC command
-      let psync_command = "*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n";
-      let _ = master_stream.write_all(psync_command.as_bytes());
-      // Read PSYNC response
-      let _ = master_stream.read(&mut buffer);
-    }
+    thread::spawn(move || {
+      if let Ok(mut master_stream) = std::net::TcpStream::connect(&master_addr) {
+        // Send PING command as RESP array
+        let ping_command = "*1\r\n$4\r\nPING\r\n";
+        let _ = master_stream.write_all(ping_command.as_bytes());
+        // Read PING response
+        let mut buffer = [0; 1024];
+        let _ = master_stream.read(&mut buffer);
+        // Send REPLCONF listening-port command
+        let port_str = port.to_string();
+        let replconf_port = format!("*3\r\n$8\r\nREPLCONF\r\n$14\r\nlistening-port\r\n${}\r\n{}\r\n", port_str.len(), port_str);
+        let _ = master_stream.write_all(replconf_port.as_bytes());     
+        // Read REPLCONF response
+        let _ = master_stream.read(&mut buffer);
+        // Send REPLCONF capa psync2 command
+        let replconf_capa = "*3\r\n$8\r\nREPLCONF\r\n$4\r\ncapa\r\n$6\r\npsync2\r\n";
+        let _ = master_stream.write_all(replconf_capa.as_bytes());
+        // Read REPLCONF response
+        let _ = master_stream.read(&mut buffer);
+        // Send PSYNC command
+        let psync_command = "*3\r\n$5\r\nPSYNC\r\n$1\r\n?\r\n$2\r\n-1\r\n";
+        let _ = master_stream.write_all(psync_command.as_bytes());
+        // Read PSYNC response and RDB file
+        let _ = master_stream.read(&mut buffer);
+        // After handshake, continuously read and process commands from master
+        let mut is_replica_connection = true;
+
+        loop {
+          let mut cmd_buffer = [0; 512];
+
+          match master_stream.read(&mut cmd_buffer) {
+            Ok(0) => break, // Master closed connection
+            Ok(n) => {
+              let input = String::from_utf8_lossy(&cmd_buffer[..n]);
+              // Parse and process multiple commands that might be in one TCP segment
+              let commands = parse_multiple_commands(&input);
+              for command in commands {
+                let _ = parse_and_respond(&command, store_clone.clone(), blocked_clients_clone.clone(), blocked_stream_clients_clone.clone(), &mut false, &mut Vec::new(), true, None, replica_connections_clone.clone(), &mut is_replica_connection);
+              }
+            }
+            Err(_) => break, // Network error
+          }
+        }
+      }
+    });
   }
   
   let listener = TcpListener::bind(format!("127.0.0.1:{}", port)).unwrap();
