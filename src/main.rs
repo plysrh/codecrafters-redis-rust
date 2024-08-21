@@ -1271,6 +1271,13 @@ fn main() {
 
                 // Don't track GETACK bytes - it's a query command, not a write command
               } else {
+                // Track bytes first for non-GETACK commands
+                {
+                  let mut offset = replica_offset_clone.lock().unwrap();
+
+                  *offset += n;
+                }
+                
                 // Parse and process non-GETACK commands
                 let commands = parse_multiple_commands(&input);
 
@@ -1280,13 +1287,6 @@ fn main() {
                   if !response.is_empty() {
                     let _ = master_stream.write_all(response.as_bytes());
                   }
-                }
-                
-                // Track total bytes received in this TCP segment after processing (only for non-GETACK)
-                {
-                  let mut offset = replica_offset_clone.lock().unwrap();
-
-                  *offset += n;
                 }
               }
             }
