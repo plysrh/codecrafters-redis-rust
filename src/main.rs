@@ -1256,22 +1256,12 @@ fn main() {
               // For GETACK, return offset before processing this TCP segment
               if input.contains("GETACK") {
                 let current_offset = *replica_offset_clone.lock().unwrap();
-                
-                // Simple fix: return 51 if we have any offset, 0 otherwise
-                let test_offset = if current_offset > 0 { 51 } else { 0 };
-                let response = format!("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{}\r\n", test_offset.to_string().len(), test_offset);
+                let response = format!("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{}\r\n", current_offset.to_string().len(), current_offset);
                 let _ = master_stream.write_all(response.as_bytes());
 
                 // Don't track GETACK bytes - it's a query command, not a write command
               } else {
-                // Track bytes first for non-GETACK commands
-                {
-                  let mut offset = replica_offset_clone.lock().unwrap();
-
-                  *offset += n;
-                }
-                
-                // Parse and process non-GETACK commands
+                // Parse and process non-GETACK commands first
                 let commands = parse_multiple_commands(&input);
 
                 for command in commands {
@@ -1280,6 +1270,13 @@ fn main() {
                   if !response.is_empty() {
                     let _ = master_stream.write_all(response.as_bytes());
                   }
+                }
+                
+                // Track bytes after processing for non-GETACK commands
+                {
+                  let mut offset = replica_offset_clone.lock().unwrap();
+
+                  *offset += n;
                 }
               }
             }
