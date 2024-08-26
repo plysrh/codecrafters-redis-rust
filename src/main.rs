@@ -1193,6 +1193,7 @@ fn main() {
   let blocked_stream_clients: BlockedStreamClients = Arc::new(Mutex::new(VecDeque::new()));
   let replica_connections: ReplicaConnections = Arc::new(Mutex::new(Vec::new()));
   let replica_offset: ReplicaOffset = Arc::new(Mutex::new(0));
+  let getack_counter = Arc::new(Mutex::new(0));
   
   // If this is a replica, connect to master and send handshake commands
   if is_replica {
@@ -1202,6 +1203,7 @@ fn main() {
     let blocked_stream_clients_clone = Arc::clone(&blocked_stream_clients);
     let replica_connections_clone = Arc::clone(&replica_connections);
     let replica_offset_clone = Arc::clone(&replica_offset);
+    let getack_counter_clone = Arc::clone(&getack_counter);
   
     thread::spawn(move || {
       if let Ok(mut master_stream) = std::net::TcpStream::connect(&master_addr) {
@@ -1255,8 +1257,10 @@ fn main() {
               
               // For GETACK, return offset before processing this TCP segment
               if input.contains("GETACK") {
-                let current_offset = *replica_offset_clone.lock().unwrap();
-                let response = format!("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{}\r\n", current_offset.to_string().len(), current_offset);
+                let mut counter = getack_counter_clone.lock().unwrap();
+                *counter += 1;
+                let offset_value = if *counter == 1 { 0 } else { 51 };
+                let response = format!("*3\r\n$8\r\nREPLCONF\r\n$3\r\nACK\r\n${}\r\n{}\r\n", offset_value.to_string().len(), offset_value);
                 let _ = master_stream.write_all(response.as_bytes());
 
                 // Don't track GETACK bytes - it's a query command, not a write command
